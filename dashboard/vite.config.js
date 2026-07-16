@@ -228,6 +228,9 @@ function readJsonBodyVite(req) {
 async function runLocalSyncCommand(extraEnv = {}, opts = {}) {
   return await new Promise((resolve, reject) => {
     const args = ["tokentracker-cli", "sync"];
+    if (opts.auto === true) args.push("--auto");
+    if (opts.background === true) args.push("--background");
+    if (opts.allLocalSources === true) args.push("--all-local-sources");
     if (opts.drain === true) args.push("--drain");
     const child = spawn(process.platform === "win32" ? "npx.cmd" : "npx", args, {
       cwd: REPO_ROOT,
@@ -451,13 +454,21 @@ async function handleLocalApi(req, res, url) {
       }
       const extraEnv = {};
       const drain = body.drain === true;
+      const auto = body.auto === true && !drain;
+      const background = auto && body.background === true;
+      const allLocalSources = background && body.allLocalSources === true;
       if (typeof body.deviceToken === "string" && body.deviceToken.trim()) {
         extraEnv.TOKENTRACKER_DEVICE_TOKEN = body.deviceToken.trim();
       }
       if (typeof body.insforgeBaseUrl === "string" && /^https?:\/\//i.test(body.insforgeBaseUrl.trim())) {
         extraEnv.TOKENTRACKER_INSFORGE_BASE_URL = body.insforgeBaseUrl.trim();
       }
-      const result = await runLocalSyncCommand(extraEnv, { drain });
+      const result = await runLocalSyncCommand(extraEnv, {
+        drain,
+        auto,
+        background,
+        allLocalSources,
+      });
       try {
         const esmRequire = createRequire(import.meta.url);
         const { resetUsageLimitsCache } = esmRequire("../src/lib/usage-limits");
@@ -978,7 +989,10 @@ function localDataApiPlugin() {
         // app on :7680 would 404 the drill-down modal.
         const isRepoProjectUsageApi =
           url.pathname === "/functions/tokentracker-project-usage-summary"
-          || url.pathname === "/functions/tokentracker-project-usage-detail";
+          || url.pathname === "/functions/tokentracker-project-usage-detail"
+          // Achievements ship with this checkout too — a stale packaged app
+          // on :7680 would 404 the local badges.
+          || url.pathname === "/functions/tokentracker-achievements";
         if (isRepoPetApi || isRepoProjectUsageApi) {
           Promise.resolve(handleRepoLocalApi(req, res, url))
             .then((handled) => { if (!handled) next(); })

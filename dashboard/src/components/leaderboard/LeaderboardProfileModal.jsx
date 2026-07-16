@@ -4,7 +4,10 @@ import React, { useEffect, useMemo, useState } from "react";
 import { Link } from "react-router-dom";
 import { copy } from "../../lib/copy";
 import { formatCompactNumber, formatUsdCurrency } from "../../lib/format";
+import { formatProviderDisplayName } from "../../lib/provider-display";
 import { useCurrency } from "../../hooks/useCurrency.js";
+import { useTokenFormat } from "../../hooks/useTokenFormat.js";
+import { TOKEN_FORMAT_MODES } from "../../lib/token-format.js";
 import { getLeaderboardProfile } from "../../lib/api";
 import { resolveAuthAccessTokenWithRetry } from "../../lib/auth-token";
 import { buildActivityHeatmap } from "../../lib/activity-heatmap";
@@ -17,6 +20,14 @@ import { LikeButton } from "../../ui/dashboard/components/LikeButton.jsx";
 import { getInsforgeRemoteUrl } from "../../lib/insforge-config";
 import { safeWriteClipboard } from "../../lib/safe-browser";
 import { useInsforgeAuth } from "../../contexts/InsforgeAuthContext.jsx";
+import { AchievementsSection } from "../../ui/achievements/AchievementsSection.jsx";
+import { AvatarWithBadge } from "../../ui/achievements/AvatarWithBadge.jsx";
+import { BadgeStrip } from "../../ui/achievements/BadgeStrip.jsx";
+import { highestBadge } from "../../ui/achievements/badge-catalog";
+import { TokenFormatModeOverride } from "../../ui/foundation/TokenFormatProvider.jsx";
+
+// Lazy: the 3D coin + dialog code ships only when a badge is clicked.
+const BadgeDetailModal = React.lazy(() => import("../../ui/achievements/BadgeDetailModal.jsx"));
 
 function formatCost(value, currency, rate) {
   const n = Number(value);
@@ -40,12 +51,6 @@ function formatCostCompact(value, currency, rate) {
   const converted = currency === "USD" ? n : n * (rate || 1);
   const symbol = currency === "USD" ? "$" : "";
   return `${symbol}${formatCompactNumber(converted, { decimals: 1 })}`;
-}
-
-function formatTokens(value) {
-  const n = Number(value);
-  if (!Number.isFinite(n) || n <= 0) return "0";
-  return formatCompactNumber(n, { decimals: 1 });
 }
 
 /**
@@ -201,10 +206,11 @@ function SectionLabel({ children }) {
 }
 
 /** Stat number stacked over caption label. */
-function Stat({ value, label }) {
+function Stat({ value, label, title }) {
   return (
     <div>
-      <div 
+      <div
+        title={title}
         className="text-2xl font-black tabular-nums tracking-tight leading-none text-oai-black dark:text-white"
         style={{ 
           fontFamily: '"DIN Alternate-Bold", "DIN Alternate", "DIN Condensed-Bold", "Impact", -apple-system, sans-serif',
@@ -296,7 +302,7 @@ function Header({ user, onClose }) {
  * larger avatar, the name as the page's primary heading, and the rank pushed
  * to the right edge as a deliberate counterweight.
  */
-function PageHero({ user }) {
+function PageHero({ user, topBadge }) {
   const handle = extractGithubHandle(user?.github_url);
   const rank = Number(user?.rank) || 0;
   const rankTone =
@@ -309,12 +315,13 @@ function PageHero({ user }) {
           : "text-oai-gray-400 dark:text-oai-gray-500";
   return (
     <div className="flex items-center gap-5 px-6 sm:px-8 pt-8 pb-7">
-      <LeaderboardAvatar
+      <AvatarWithBadge
+        badge={topBadge}
         avatarUrl={user?.avatar_url}
         displayName={user?.display_name || ""}
         seed={user?.user_id || user?.display_name}
         size="xl"
-        className="shrink-0 ring-1 ring-oai-gray-200 dark:ring-oai-gray-800"
+        className="shrink-0 ring-1 ring-oai-gray-200 dark:ring-oai-gray-800 rounded-full"
       />
       <div className="min-w-0 flex-1 flex items-center justify-between gap-4">
         <div className="min-w-0 flex-1">
@@ -352,6 +359,7 @@ function PageHero({ user }) {
 }
 
 function ProviderList({ data }) {
+  const { formatTokens, formatTokensTooltip } = useTokenFormat();
   const arr = Array.isArray(data) ? data : [];
   if (arr.length === 0) {
     return (
@@ -369,8 +377,8 @@ function ProviderList({ data }) {
             <span className="shrink-0 inline-flex items-center justify-center w-4 h-4">
               <ProviderIcon provider={String(p.source).toUpperCase()} size={14} />
             </span>
-            <span className="shrink-0 capitalize w-16 text-oai-gray-700 dark:text-oai-gray-300">
-              {p.source}
+            <span className="w-20 shrink-0 text-oai-gray-700 dark:text-oai-gray-300">
+              {formatProviderDisplayName(p.source)}
             </span>
             <span className="flex-1 h-[3px] rounded-full bg-oai-gray-200/60 dark:bg-oai-gray-800/80 overflow-hidden">
               <span
@@ -378,7 +386,7 @@ function ProviderList({ data }) {
                 style={{ width: `${(pct * 100).toFixed(1)}%` }}
               />
             </span>
-            <span className="shrink-0 w-14 text-right tabular-nums text-oai-gray-700 dark:text-oai-gray-300">
+            <span title={formatTokensTooltip(p.total_tokens)} className="shrink-0 w-14 text-right tabular-nums text-oai-gray-700 dark:text-oai-gray-300">
               {formatTokens(p.total_tokens)}
             </span>
             <span className="shrink-0 w-10 text-right tabular-nums text-oai-gray-500 dark:text-oai-gray-400">
@@ -429,6 +437,7 @@ function CopyAction({ icon: Icon, label, value }) {
  * header renders without a close button.
  */
 export function ProfileContent({ data, currency, rate, onClose, variant = "modal" }) {
+  const { formatTokens, formatTokensTooltip } = useTokenFormat();
   const {
     user,
     totals,
@@ -443,6 +452,9 @@ export function ProfileContent({ data, currency, rate, onClose, variant = "modal
   const heatmapData = useMemo(() => buildHeatmapForModal(heatmap), [heatmap]);
   const favoriteName = models?.favorite?.model_name;
   const modelCount = Number(models?.count) || 0;
+  // Older edge deployments don't send `badges` — everything guards on this.
+  const badges = Array.isArray(data.badges) ? data.badges : [];
+  const [selectedBadge, setSelectedBadge] = useState(null);
 
   // Only the profile owner sees the embeddable badge (it belongs to them); the
   // leaderboard user_id matches the signed-in InsForge auth user id.
@@ -455,7 +467,7 @@ export function ProfileContent({ data, currency, rate, onClose, variant = "modal
 
   return (
     <>
-      {isPage ? <PageHero user={user} /> : <Header user={user} onClose={onClose} />}
+      {isPage ? <PageHero user={user} topBadge={highestBadge(badges)} /> : <Header user={user} onClose={onClose} />}
       <div
         className={cn(
           "space-y-6",
@@ -468,6 +480,7 @@ export function ProfileContent({ data, currency, rate, onClose, variant = "modal
         <div className="grid grid-cols-2 sm:grid-cols-4 gap-x-6 gap-y-4">
           <Stat
             value={formatTokens(totals?.total_tokens)}
+            title={formatTokensTooltip(totals?.total_tokens)}
             label={copy("leaderboard.profile_modal.stat.total_tokens")}
           />
           <Stat
@@ -497,7 +510,7 @@ export function ProfileContent({ data, currency, rate, onClose, variant = "modal
           <FactRow label={copy("leaderboard.profile_modal.best_day.title")}>
             {bestDay ? (
               <>
-                <span className="font-mono text-xs tracking-tight bg-oai-gray-100/60 dark:bg-oai-gray-900/50 px-1.5 py-0.5 rounded border border-oai-gray-200/30 dark:border-oai-gray-800/30">
+                <span title={formatTokensTooltip(bestDay.total_tokens)} className="font-mono text-xs tracking-tight bg-oai-gray-100/60 dark:bg-oai-gray-900/50 px-1.5 py-0.5 rounded border border-oai-gray-200/30 dark:border-oai-gray-800/30">
                   {formatTokens(bestDay.total_tokens)}
                 </span>
                 <span className="text-xs text-oai-gray-500 dark:text-oai-gray-400 font-mono">
@@ -529,6 +542,29 @@ export function ProfileContent({ data, currency, rate, onClose, variant = "modal
             )}
           </FactRow>
         </dl>
+
+        {/* Achievements. The modal is space-constrained: one overlapping
+            coin strip (click a coin for details). The standalone /u/ page has
+            room for the full grid with names, tiers, and (own view) progress. */}
+        {(isOwnProfile || badges.some((b) => (b?.tier || 0) >= 1)) && (
+          <section className="border-t border-oai-gray-200/70 dark:border-oai-gray-800/60 pt-5">
+            <SectionLabel>{copy("achievements.section.title")}</SectionLabel>
+            {isPage ? (
+              <AchievementsSection
+                achievements={badges}
+                isOwn={isOwnProfile && Boolean(data.badges_include_unearned)}
+                scope="cloud"
+                onSelect={setSelectedBadge}
+              />
+            ) : (
+              <BadgeStrip
+                badges={badges}
+                isOwn={isOwnProfile && Boolean(data.badges_include_unearned)}
+                onSelect={setSelectedBadge}
+              />
+            )}
+          </section>
+        )}
 
         {heatmapData && (
           <section className="border-t border-oai-gray-200/70 dark:border-oai-gray-800/60 pt-5">
@@ -581,6 +617,11 @@ export function ProfileContent({ data, currency, rate, onClose, variant = "modal
         )}
       </div>
 
+      {selectedBadge && (
+        <React.Suspense fallback={null}>
+          <BadgeDetailModal badge={selectedBadge} onClose={() => setSelectedBadge(null)} />
+        </React.Suspense>
+      )}
     </>
   );
 }
@@ -672,7 +713,9 @@ export function LeaderboardProfileModal({ isOpen, onClose, userId, period, acces
               </div>
             )}
             {!state.loading && !state.error && state.data && (
-              <ProfileContent data={state.data} currency={currency} rate={rate} onClose={onClose} />
+              <TokenFormatModeOverride mode={TOKEN_FORMAT_MODES.COMPACT}>
+                <ProfileContent data={state.data} currency={currency} rate={rate} onClose={onClose} />
+              </TokenFormatModeOverride>
             )}
           </Dialog.Popup>
         </Dialog.Viewport>

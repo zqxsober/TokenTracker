@@ -4,12 +4,21 @@ const path = require("node:path");
 const fs = require("node:fs/promises");
 const { test } = require("node:test");
 
+// These tests only exercise hook/config/notify wiring, never the copied runtime
+// or a real first sync. Skip both so each cmdInit doesn't copy ~10 MB and spawn
+// a `sync --drain` subprocess — that dominated the suite's wall time.
+process.env.TOKENTRACKER_SKIP_LOCAL_RUNTIME_COPY = "1";
+process.env.TOKENTRACKER_SKIP_FIRST_SYNC = "1";
+process.env.TOKENTRACKER_SKIP_OPENCLAW_CLI = "1";
+
 const {
   cmdInit,
   buildNotifyHandler,
   repairCodexNotifyIntegration,
+  repairRuntimeIntegrations,
 } = require("../src/commands/init");
 const { cmdUninstall } = require("../src/commands/uninstall");
+const { withHome } = require("./helpers/with-home");
 const { buildClaudeHookCommand } = require("../src/lib/claude-config");
 const { buildGeminiHookCommand } = require("../src/lib/gemini-config");
 const {
@@ -63,6 +72,43 @@ async function runGeneratedNotifyHandler({ trackerDir, notify, args = ["--source
     child.stdin?.end();
   });
 }
+
+test("notify handler runs local source sync without a cloud device token", async () => {
+  const tmp = await fs.mkdtemp(path.join(os.tmpdir(), "tokentracker-notify-local-sync-"));
+  try {
+    const trackerDir = path.join(tmp, "tracker");
+    const trackerBinPath = path.join(trackerDir, "app", "bin", "tracker.js");
+    const markerPath = path.join(tmp, "sync-args.json");
+    const notifyPath = path.join(tmp, "notify.cjs");
+    await fs.mkdir(path.dirname(trackerBinPath), { recursive: true });
+    await fs.writeFile(
+      trackerBinPath,
+      `require("node:fs").writeFileSync(${JSON.stringify(markerPath)}, JSON.stringify(process.argv.slice(2)));\n`,
+      "utf8",
+    );
+    await fs.writeFile(
+      notifyPath,
+      buildNotifyHandler({ trackerDir, packageName: "tokentracker-cli" }),
+      "utf8",
+    );
+
+    const env = { ...process.env };
+    delete env.TOKENTRACKER_DEVICE_TOKEN;
+    await new Promise((resolve, reject) => {
+      require("node:child_process").execFile(
+        process.execPath,
+        [notifyPath, "--source=codex", "turn-ended"],
+        { env },
+        (err) => (err ? reject(err) : resolve()),
+      );
+    });
+
+    const marker = await waitForFile(markerPath, { timeoutMs: 5000 });
+    assert.deepEqual(JSON.parse(marker), ["sync", "--auto", "--from-notify", "--source", "codex"]);
+  } finally {
+    await fs.rm(tmp, { recursive: true, force: true });
+  }
+});
 
 test("notify handler chains executable original notify commands and skips stale explicit paths", async () => {
   const tmp = await fs.mkdtemp(path.join(os.tmpdir(), "tokentracker-notify-chain-"));
@@ -225,6 +271,447 @@ test("notify handler avoids duplicating existing payload args when chaining", as
   }
 });
 
+test("notify handler skips interpreter original notify when script target is missing", async () => {
+  const tmp = await fs.mkdtemp(path.join(os.tmpdir(), "tokentracker-notify-chain-"));
+  try {
+    const markerPath = path.join(tmp, "missing-script-marker");
+    const fakeNodePath = path.join(tmp, "node");
+    const missingScriptPath = path.join(tmp, "missing-notify.js");
+    await fs.writeFile(
+      fakeNodePath,
+      `#!/usr/bin/env node\nrequire('node:fs').writeFileSync(${JSON.stringify(markerPath)}, process.argv.slice(2).join('|'));\n`,
+      "utf8",
+    );
+    await fs.chmod(fakeNodePath, 0o755);
+
+    await runGeneratedNotifyHandler({
+      trackerDir: path.join(tmp, "tracker-missing-script"),
+      notify: [fakeNodePath, missingScriptPath, "turn-ended"],
+    });
+
+    assert.equal(await waitForFile(markerPath), null);
+
+    await runGeneratedNotifyHandler({
+      trackerDir: path.join(tmp, "tracker-missing-env-script"),
+      notify: ["/usr/bin/env", fakeNodePath, missingScriptPath, "turn-ended"],
+    });
+
+    assert.equal(await waitForFile(markerPath), null);
+  } finally {
+    await fs.rm(tmp, { recursive: true, force: true });
+  }
+});
+
+test("notify handler skips node-like original notify without a script target", async () => {
+  const tmp = await fs.mkdtemp(path.join(os.tmpdir(), "tokentracker-notify-chain-"));
+  try {
+    const markerPath = path.join(tmp, "missing-target-marker");
+    const fakeNodePath = path.join(tmp, "node");
+    await fs.writeFile(
+      fakeNodePath,
+      `#!/usr/bin/env node\nrequire('node:fs').writeFileSync(${JSON.stringify(markerPath)}, process.argv.slice(2).join('|'));\n`,
+      "utf8",
+    );
+    await fs.chmod(fakeNodePath, 0o755);
+
+    await runGeneratedNotifyHandler({
+      trackerDir: path.join(tmp, "tracker-node-no-target"),
+      notify: [fakeNodePath],
+    });
+    assert.equal(await waitForFile(markerPath), null);
+
+    await runGeneratedNotifyHandler({
+      trackerDir: path.join(tmp, "tracker-env-node-no-target"),
+      notify: ["/usr/bin/env", fakeNodePath],
+    });
+    assert.equal(await waitForFile(markerPath), null);
+
+    await runGeneratedNotifyHandler({
+      trackerDir: path.join(tmp, "tracker-node-payload-token"),
+      notify: [fakeNodePath, "turn-ended"],
+    });
+    assert.equal(await waitForFile(markerPath), null);
+
+    await runGeneratedNotifyHandler({
+      trackerDir: path.join(tmp, "tracker-env-node-payload-token"),
+      notify: ["/usr/bin/env", fakeNodePath, "turn-ended"],
+    });
+    assert.equal(await waitForFile(markerPath), null);
+  } finally {
+    await fs.rm(tmp, { recursive: true, force: true });
+  }
+});
+
+test("notify handler validates env split-string interpreter targets", async () => {
+  const tmp = await fs.mkdtemp(path.join(os.tmpdir(), "tokentracker-notify-chain-"));
+  try {
+    const markerPath = path.join(tmp, "env-split-marker");
+    const fakeEnvPath = path.join(tmp, "env");
+    const fakeNodePath = path.join(tmp, "node");
+    const explicitScriptPath = path.join(tmp, "notify-script.js");
+    await fs.writeFile(
+      fakeEnvPath,
+      `#!/usr/bin/env node\nrequire('node:fs').writeFileSync(${JSON.stringify(markerPath)}, process.argv.slice(2).join('|'));\n`,
+      "utf8",
+    );
+    await fs.chmod(fakeEnvPath, 0o755);
+    await fs.writeFile(fakeNodePath, "// readable node executable placeholder\n", "utf8");
+    await fs.writeFile(explicitScriptPath, "// readable notify script\n", "utf8");
+
+    for (const optionNotify of [
+      [fakeEnvPath, "-C", tmp, fakeNodePath, "turn-ended"],
+      [fakeEnvPath, "-P", tmp, fakeNodePath, "turn-ended"],
+      [fakeEnvPath, "--chdir", tmp, fakeNodePath, "turn-ended"],
+      [fakeEnvPath, `--chdir=${tmp}`, fakeNodePath, "turn-ended"],
+      [fakeEnvPath, "--path", tmp, fakeNodePath, "turn-ended"],
+      [fakeEnvPath, `--path=${tmp}`, fakeNodePath, "turn-ended"],
+    ]) {
+      await runGeneratedNotifyHandler({
+        trackerDir: path.join(tmp, `tracker-env-option-payload-token-${optionNotify[1].replace(/[^A-Za-z0-9]/g, "-")}`),
+        notify: optionNotify,
+      });
+      assert.equal(await waitForFile(markerPath, { timeoutMs: 500 }), null);
+    }
+
+    await runGeneratedNotifyHandler({
+      trackerDir: path.join(tmp, "tracker-env-value-option-explicit-script"),
+      notify: [fakeEnvPath, "-C", tmp, fakeNodePath, explicitScriptPath],
+    });
+    assert.equal(
+      await waitForFile(markerPath, { timeoutMs: 5000 }),
+      `-C|${tmp}|${fakeNodePath}|${explicitScriptPath}|turn-ended`,
+    );
+    await fs.rm(markerPath, { force: true });
+
+    const chdirDir = path.join(tmp, "env-chdir");
+    const relativeScriptName = "relative-notify.js";
+    const relativeScriptPath = path.join(chdirDir, relativeScriptName);
+    await fs.mkdir(chdirDir);
+    await fs.writeFile(relativeScriptPath, "// readable relative notify script\n", "utf8");
+
+    await runGeneratedNotifyHandler({
+      trackerDir: path.join(tmp, "tracker-env-chdir-relative-explicit-script"),
+      notify: [fakeEnvPath, "--chdir", chdirDir, fakeNodePath, `./${relativeScriptName}`],
+    });
+    assert.equal(
+      await waitForFile(markerPath, { timeoutMs: 5000 }),
+      `--chdir|${chdirDir}|${fakeNodePath}|./${relativeScriptName}|turn-ended`,
+    );
+    await fs.rm(markerPath, { force: true });
+
+    await runGeneratedNotifyHandler({
+      trackerDir: path.join(tmp, "tracker-env-chdir-relative-missing-script"),
+      notify: [fakeEnvPath, "--chdir", tmp, fakeNodePath, `./${relativeScriptName}`],
+    });
+    assert.equal(await waitForFile(markerPath, { timeoutMs: 500 }), null);
+
+    await runGeneratedNotifyHandler({
+      trackerDir: path.join(tmp, "tracker-env-chdir-generic-relative-missing-command"),
+      notify: [fakeEnvPath, "--chdir", tmp, "./missing-generic-notify.sh"],
+    });
+    assert.equal(await waitForFile(markerPath, { timeoutMs: 500 }), null);
+
+    await runGeneratedNotifyHandler({
+      trackerDir: path.join(tmp, "tracker-env-short-chdir-generic-relative-missing-command"),
+      notify: [fakeEnvPath, "-C", tmp, "./missing-generic-notify.sh"],
+    });
+    assert.equal(await waitForFile(markerPath, { timeoutMs: 500 }), null);
+
+    await runGeneratedNotifyHandler({
+      trackerDir: path.join(tmp, "tracker-env-unknown-option-explicit-script"),
+      notify: [fakeEnvPath, "--unknown-option", fakeNodePath, explicitScriptPath],
+    });
+    assert.equal(await waitForFile(markerPath, { timeoutMs: 500 }), null);
+
+    await runGeneratedNotifyHandler({
+      trackerDir: path.join(tmp, "tracker-env-split-payload-token"),
+      notify: [fakeEnvPath, "-S", `${fakeNodePath} turn-ended`],
+    });
+    assert.equal(await waitForFile(markerPath, { timeoutMs: 500 }), null);
+
+    await runGeneratedNotifyHandler({
+      trackerDir: path.join(tmp, "tracker-env-long-split-payload-token"),
+      notify: [fakeEnvPath, "--split-string", `${fakeNodePath} turn-ended`],
+    });
+    assert.equal(await waitForFile(markerPath, { timeoutMs: 500 }), null);
+
+    await runGeneratedNotifyHandler({
+      trackerDir: path.join(tmp, "tracker-env-split-assignment-payload-token"),
+      notify: [fakeEnvPath, "-S", `TOKENTRACKER_TEST=1 ${fakeNodePath} turn-ended`],
+    });
+    assert.equal(await waitForFile(markerPath, { timeoutMs: 500 }), null);
+
+    await runGeneratedNotifyHandler({
+      trackerDir: path.join(tmp, "tracker-env-split-double-dash-payload-token"),
+      notify: [fakeEnvPath, "-S", `-- ${fakeNodePath} turn-ended`],
+    });
+    assert.equal(await waitForFile(markerPath, { timeoutMs: 500 }), null);
+
+    await runGeneratedNotifyHandler({
+      trackerDir: path.join(tmp, "tracker-env-double-dash-assignment-payload-token"),
+      notify: [fakeEnvPath, "--", "TOKENTRACKER_TEST=1", fakeNodePath, "turn-ended"],
+    });
+    assert.equal(await waitForFile(markerPath, { timeoutMs: 500 }), null);
+
+    await runGeneratedNotifyHandler({
+      trackerDir: path.join(tmp, "tracker-env-split-double-dash-assignment-payload-token"),
+      notify: [fakeEnvPath, "-S", `-- TOKENTRACKER_TEST=1 ${fakeNodePath} turn-ended`],
+    });
+    assert.equal(await waitForFile(markerPath, { timeoutMs: 500 }), null);
+
+    await runGeneratedNotifyHandler({
+      trackerDir: path.join(tmp, "tracker-env-split-explicit-script"),
+      notify: [fakeEnvPath, "-S", `${fakeNodePath} ${explicitScriptPath}`],
+    });
+    assert.equal(
+      await waitForFile(markerPath, { timeoutMs: 5000 }),
+      `-S|${fakeNodePath} ${explicitScriptPath}|turn-ended`,
+    );
+    await fs.rm(markerPath, { force: true });
+
+    await runGeneratedNotifyHandler({
+      trackerDir: path.join(tmp, "tracker-env-long-split-explicit-script"),
+      notify: [fakeEnvPath, `--split-string=${fakeNodePath} ${explicitScriptPath}`],
+    });
+    assert.equal(
+      await waitForFile(markerPath, { timeoutMs: 5000 }),
+      `--split-string=${fakeNodePath} ${explicitScriptPath}|turn-ended`,
+    );
+    await fs.rm(markerPath, { force: true });
+
+    await runGeneratedNotifyHandler({
+      trackerDir: path.join(tmp, "tracker-env-split-assignment-explicit-script"),
+      notify: [fakeEnvPath, "-S", `TOKENTRACKER_TEST=1 ${fakeNodePath} ${explicitScriptPath}`],
+    });
+    assert.equal(
+      await waitForFile(markerPath, { timeoutMs: 5000 }),
+      `-S|TOKENTRACKER_TEST=1 ${fakeNodePath} ${explicitScriptPath}|turn-ended`,
+    );
+    await fs.rm(markerPath, { force: true });
+
+    await runGeneratedNotifyHandler({
+      trackerDir: path.join(tmp, "tracker-env-double-dash-assignment-explicit-script"),
+      notify: [fakeEnvPath, "--", "TOKENTRACKER_TEST=1", fakeNodePath, explicitScriptPath],
+    });
+    assert.equal(
+      await waitForFile(markerPath, { timeoutMs: 5000 }),
+      `--|TOKENTRACKER_TEST=1|${fakeNodePath}|${explicitScriptPath}|turn-ended`,
+    );
+    await fs.rm(markerPath, { force: true });
+
+    await runGeneratedNotifyHandler({
+      trackerDir: path.join(tmp, "tracker-env-split-double-dash-assignment-explicit-script"),
+      notify: [fakeEnvPath, "-S", `-- TOKENTRACKER_TEST=1 ${fakeNodePath} ${explicitScriptPath}`],
+    });
+    assert.equal(
+      await waitForFile(markerPath, { timeoutMs: 5000 }),
+      `-S|-- TOKENTRACKER_TEST=1 ${fakeNodePath} ${explicitScriptPath}|turn-ended`,
+    );
+  } finally {
+    await fs.rm(tmp, { recursive: true, force: true });
+  }
+});
+
+test("notify handler treats exe-suffixed runtimes as node-like interpreters", async () => {
+  const tmp = await fs.mkdtemp(path.join(os.tmpdir(), "tokentracker-notify-chain-"));
+  try {
+    for (const runtimeName of ["node", "bun", "deno"]) {
+      const markerPath = path.join(tmp, `${runtimeName}-exe-marker`);
+      const fakeRuntimePath = path.join(tmp, `${runtimeName}.exe`);
+      const explicitScriptPath = path.join(tmp, `${runtimeName}-notify.js`);
+      await fs.writeFile(
+        fakeRuntimePath,
+        `#!/usr/bin/env node\nrequire('node:fs').writeFileSync(${JSON.stringify(markerPath)}, process.argv.slice(2).join('|'));\n`,
+        "utf8",
+      );
+      await fs.chmod(fakeRuntimePath, 0o755);
+      await fs.writeFile(explicitScriptPath, "// readable notify script\n", "utf8");
+
+      const explicitNotify =
+        runtimeName === "node"
+          ? [fakeRuntimePath, explicitScriptPath, "turn-ended"]
+          : [fakeRuntimePath, "run", explicitScriptPath, "turn-ended"];
+      await runGeneratedNotifyHandler({
+        trackerDir: path.join(tmp, `tracker-${runtimeName}-exe-explicit-script`),
+        notify: explicitNotify,
+      });
+      assert.match(
+        await waitForFile(markerPath, { timeoutMs: 5000 }),
+        new RegExp(`${explicitScriptPath.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}\\|turn-ended`),
+      );
+      await fs.rm(markerPath, { force: true });
+
+      const payloadNotify =
+        runtimeName === "node"
+          ? [fakeRuntimePath, "turn-ended"]
+          : [fakeRuntimePath, "run", "turn-ended"];
+      await runGeneratedNotifyHandler({
+        trackerDir: path.join(tmp, `tracker-${runtimeName}-exe-payload-token`),
+        notify: payloadNotify,
+      });
+      assert.equal(await waitForFile(markerPath, { timeoutMs: 500 }), null);
+    }
+  } finally {
+    await fs.rm(tmp, { recursive: true, force: true });
+  }
+});
+
+test("notify handler skips bun and deno original notify when payload token is not a script", async () => {
+  const tmp = await fs.mkdtemp(path.join(os.tmpdir(), "tokentracker-notify-chain-"));
+  try {
+    for (const runtimeName of ["bun", "deno"]) {
+      const markerPath = path.join(tmp, `${runtimeName}-payload-marker`);
+      const fakeRuntimePath = path.join(tmp, runtimeName);
+      const explicitScriptPath = path.join(tmp, `${runtimeName}-notify.js`);
+      const lockFilePath = path.join(tmp, `${runtimeName}-lock.json`);
+      await fs.writeFile(
+        fakeRuntimePath,
+        `#!/usr/bin/env node\nrequire('node:fs').writeFileSync(${JSON.stringify(markerPath)}, process.argv.slice(2).join('|'));\n`,
+        "utf8",
+      );
+      await fs.chmod(fakeRuntimePath, 0o755);
+      await fs.writeFile(explicitScriptPath, "// readable notify script\n", "utf8");
+      await fs.writeFile(lockFilePath, "{}\n", "utf8");
+
+      await runGeneratedNotifyHandler({
+        trackerDir: path.join(tmp, `tracker-${runtimeName}-run-explicit-script`),
+        notify: [fakeRuntimePath, "run", explicitScriptPath, "turn-ended"],
+      });
+      assert.match(
+        await waitForFile(markerPath, { timeoutMs: 5000 }),
+        new RegExp(`^run\\|${explicitScriptPath.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}\\|turn-ended`),
+      );
+      await fs.rm(markerPath, { force: true });
+
+      const valueOptionNotify =
+        runtimeName === "bun"
+          ? [fakeRuntimePath, "run", "--cwd", tmp, explicitScriptPath, "turn-ended"]
+          : [fakeRuntimePath, "run", "--preload", explicitScriptPath, explicitScriptPath, "turn-ended"];
+      await runGeneratedNotifyHandler({
+        trackerDir: path.join(tmp, `tracker-${runtimeName}-run-value-option-explicit-script`),
+        notify: valueOptionNotify,
+      });
+      assert.match(
+        await waitForFile(markerPath, { timeoutMs: 5000 }),
+        new RegExp(`${explicitScriptPath.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}\\|turn-ended$`),
+      );
+      await fs.rm(markerPath, { force: true });
+
+      if (runtimeName === "bun") {
+        const bunCwdDir = path.join(tmp, "bun-cwd");
+        const relativeBunScript = "relative-bun-notify.js";
+        await fs.mkdir(bunCwdDir, { recursive: true });
+        await fs.writeFile(path.join(bunCwdDir, relativeBunScript), "// readable notify script\n", "utf8");
+
+        await runGeneratedNotifyHandler({
+          trackerDir: path.join(tmp, "tracker-bun-run-cwd-relative-script"),
+          notify: [fakeRuntimePath, "run", "--cwd", bunCwdDir, `./${relativeBunScript}`, "turn-ended"],
+        });
+        assert.match(
+          await waitForFile(markerPath, { timeoutMs: 5000 }),
+          new RegExp(`^run\\|--cwd\\|${bunCwdDir.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}\\|\\./${relativeBunScript}\\|turn-ended`),
+        );
+        await fs.rm(markerPath, { force: true });
+
+        await runGeneratedNotifyHandler({
+          trackerDir: path.join(tmp, "tracker-bun-run-inline-cwd-relative-script"),
+          notify: [fakeRuntimePath, "run", `--cwd=${bunCwdDir}`, `./${relativeBunScript}`, "turn-ended"],
+        });
+        assert.match(
+          await waitForFile(markerPath, { timeoutMs: 5000 }),
+          new RegExp(`^run\\|--cwd=${bunCwdDir.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}\\|\\./${relativeBunScript}\\|turn-ended`),
+        );
+        await fs.rm(markerPath, { force: true });
+
+        const processCwdOnlyScriptName = `process-cwd-only-bun-notify-${path.basename(tmp)}.js`;
+        const processCwdOnlyScript = path.join(process.cwd(), processCwdOnlyScriptName);
+        await fs.writeFile(processCwdOnlyScript, "// not under bun --cwd\n", "utf8");
+        try {
+          await runGeneratedNotifyHandler({
+            trackerDir: path.join(tmp, "tracker-bun-run-cwd-rejects-process-cwd-script"),
+            notify: [fakeRuntimePath, "run", "--cwd", bunCwdDir, `./${processCwdOnlyScriptName}`, "turn-ended"],
+          });
+          assert.equal(await waitForFile(markerPath, { timeoutMs: 500 }), null);
+
+          await runGeneratedNotifyHandler({
+            trackerDir: path.join(tmp, "tracker-bun-run-inline-cwd-rejects-process-cwd-script"),
+            notify: [fakeRuntimePath, "run", `--cwd=${bunCwdDir}`, `./${processCwdOnlyScriptName}`, "turn-ended"],
+          });
+          assert.equal(await waitForFile(markerPath, { timeoutMs: 500 }), null);
+        } finally {
+          await fs.rm(processCwdOnlyScript, { force: true });
+        }
+      }
+
+      if (runtimeName === "deno") {
+        await runGeneratedNotifyHandler({
+          trackerDir: path.join(tmp, "tracker-deno-run-lock-explicit-script"),
+          notify: [fakeRuntimePath, "run", "--lock", lockFilePath, explicitScriptPath, "turn-ended"],
+        });
+        assert.equal(
+          await waitForFile(markerPath, { timeoutMs: 5000 }),
+          `run|--lock|${lockFilePath}|${explicitScriptPath}|turn-ended`,
+        );
+        await fs.rm(markerPath, { force: true });
+      }
+
+      await runGeneratedNotifyHandler({
+        trackerDir: path.join(tmp, `tracker-env-${runtimeName}-run-explicit-script`),
+        notify: ["/usr/bin/env", fakeRuntimePath, "run", explicitScriptPath, "turn-ended"],
+      });
+      assert.match(
+        await waitForFile(markerPath, { timeoutMs: 5000 }),
+        new RegExp(`^run\\|${explicitScriptPath.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}\\|turn-ended`),
+      );
+      await fs.rm(markerPath, { force: true });
+
+      await runGeneratedNotifyHandler({
+        trackerDir: path.join(tmp, `tracker-${runtimeName}-payload-token`),
+        notify: [fakeRuntimePath, "turn-ended"],
+      });
+      assert.equal(await waitForFile(markerPath, { timeoutMs: 500 }), null);
+
+      await runGeneratedNotifyHandler({
+        trackerDir: path.join(tmp, `tracker-env-${runtimeName}-payload-token`),
+        notify: ["/usr/bin/env", fakeRuntimePath, "turn-ended"],
+      });
+      assert.equal(await waitForFile(markerPath, { timeoutMs: 500 }), null);
+
+      await runGeneratedNotifyHandler({
+        trackerDir: path.join(tmp, `tracker-${runtimeName}-run-payload-token`),
+        notify: [fakeRuntimePath, "run", "turn-ended"],
+      });
+      assert.equal(await waitForFile(markerPath, { timeoutMs: 500 }), null);
+
+      const valueOptionPayloadNotify =
+        runtimeName === "bun"
+          ? [fakeRuntimePath, "run", "--cwd", tmp, "turn-ended"]
+          : [fakeRuntimePath, "run", "--preload", explicitScriptPath, "turn-ended"];
+      await runGeneratedNotifyHandler({
+        trackerDir: path.join(tmp, `tracker-${runtimeName}-run-value-option-payload-token`),
+        notify: valueOptionPayloadNotify,
+      });
+      assert.equal(await waitForFile(markerPath, { timeoutMs: 500 }), null);
+
+      if (runtimeName === "deno") {
+        await runGeneratedNotifyHandler({
+          trackerDir: path.join(tmp, "tracker-deno-run-lock-payload-token"),
+          notify: [fakeRuntimePath, "run", "--lock", lockFilePath, "turn-ended"],
+        });
+        assert.equal(await waitForFile(markerPath, { timeoutMs: 500 }), null);
+      }
+
+      await runGeneratedNotifyHandler({
+        trackerDir: path.join(tmp, `tracker-env-${runtimeName}-run-payload-token`),
+        notify: ["/usr/bin/env", fakeRuntimePath, "run", "turn-ended"],
+      });
+      assert.equal(await waitForFile(markerPath, { timeoutMs: 500 }), null);
+    }
+  } finally {
+    await fs.rm(tmp, { recursive: true, force: true });
+  }
+});
+
 test("notify handler preserves legitimate repeated payload args when chaining", async () => {
   const tmp = await fs.mkdtemp(path.join(os.tmpdir(), "tokentracker-notify-chain-"));
   try {
@@ -286,6 +773,90 @@ test("serve-time Codex notify repair installs TokenTracker and preserves Sky ori
   } finally {
     if (prevCodexHome === undefined) delete process.env.CODEX_HOME;
     else process.env.CODEX_HOME = prevCodexHome;
+    await fs.rm(tmp, { recursive: true, force: true });
+  }
+});
+
+test("serve-time runtime repair restores hooks for installed local providers", async () => {
+  const tmp = await fs.mkdtemp(path.join(os.tmpdir(), "tokentracker-runtime-repair-"));
+  const savedEnv = {
+    CODEX_HOME: process.env.CODEX_HOME,
+    GEMINI_HOME: process.env.GEMINI_HOME,
+    OPENCODE_CONFIG_DIR: process.env.OPENCODE_CONFIG_DIR,
+    CODEBUDDY_HOME: process.env.CODEBUDDY_HOME,
+    WORKBUDDY_HOME: process.env.WORKBUDDY_HOME,
+  };
+  try {
+    process.env.CODEX_HOME = path.join(tmp, ".codex");
+    process.env.GEMINI_HOME = path.join(tmp, ".gemini");
+    process.env.OPENCODE_CONFIG_DIR = path.join(tmp, ".config", "opencode");
+    process.env.CODEBUDDY_HOME = path.join(tmp, ".codebuddy");
+    process.env.WORKBUDDY_HOME = path.join(tmp, ".workbuddy");
+    const trackerDir = path.join(tmp, ".tokentracker", "tracker");
+    const binDir = path.join(tmp, ".tokentracker", "bin");
+    await Promise.all([
+      fs.mkdir(path.join(tmp, ".claude"), { recursive: true }),
+      fs.mkdir(process.env.GEMINI_HOME, { recursive: true }),
+      fs.mkdir(process.env.OPENCODE_CONFIG_DIR, { recursive: true }),
+      fs.mkdir(process.env.CODEBUDDY_HOME, { recursive: true }),
+      fs.mkdir(process.env.WORKBUDDY_HOME, { recursive: true }),
+    ]);
+    await fs.writeFile(
+      path.join(tmp, ".claude", "settings.json"),
+      JSON.stringify({ permissions: { allow: ["Read"] } }),
+      "utf8",
+    );
+
+    const result = await repairRuntimeIntegrations({ home: tmp, trackerDir, binDir });
+
+    assert.deepEqual(result.warnings, []);
+    assert.equal(result.integrations.claude.changed, true);
+    assert.equal(result.integrations.gemini.changed, true);
+    assert.equal(result.integrations.opencode.changed, true);
+    assert.equal(result.integrations.codebuddy.changed, true);
+    assert.equal(result.integrations.workbuddy.changed, true);
+    const notifyPath = path.join(binDir, "notify.cjs");
+    await fs.stat(notifyPath);
+
+    const claudeSettings = JSON.parse(
+      await fs.readFile(path.join(tmp, ".claude", "settings.json"), "utf8"),
+    );
+    assert.deepEqual(claudeSettings.permissions, { allow: ["Read"] });
+    assert.equal(
+      flattenHookEntries(claudeSettings.hooks.SessionEnd).some(
+        (hook) => hook.command === buildClaudeHookCommand(notifyPath),
+      ),
+      true,
+    );
+    assert.equal(
+      flattenHookEntries(claudeSettings.hooks.Stop).some(
+        (hook) => hook.command === buildClaudeHookCommand(notifyPath),
+      ),
+      true,
+    );
+
+    const geminiSettings = JSON.parse(
+      await fs.readFile(path.join(process.env.GEMINI_HOME, "settings.json"), "utf8"),
+    );
+    assert.equal(geminiSettings.tools.enableHooks, true);
+    assert.equal(
+      flattenHookEntries(geminiSettings.hooks.SessionEnd).some(
+        (hook) => hook.command === buildGeminiHookCommand(notifyPath),
+      ),
+      true,
+    );
+    assert.equal(
+      await fs.readFile(
+        path.join(process.env.OPENCODE_CONFIG_DIR, "plugin", DEFAULT_PLUGIN_NAME),
+        "utf8",
+      ),
+      buildOpencodePlugin({ notifyPath }),
+    );
+  } finally {
+    for (const [key, value] of Object.entries(savedEnv)) {
+      if (value === undefined) delete process.env[key];
+      else process.env[key] = value;
+    }
     await fs.rm(tmp, { recursive: true, force: true });
   }
 });
@@ -378,11 +949,11 @@ test("serve-time Codex notify repair refreshes stale backup when active notify i
 
 test("serve-time Codex notify repair clears stale backup when active notify is absent", async () => {
   const tmp = await fs.mkdtemp(path.join(os.tmpdir(), "tokentracker-notify-repair-"));
-  const prevHome = process.env.HOME;
+  let restoreHome = () => {};
   const prevCodexHome = process.env.CODEX_HOME;
   const prevWrite = process.stdout.write;
   try {
-    process.env.HOME = tmp;
+    restoreHome = withHome(tmp);
     process.env.CODEX_HOME = path.join(tmp, ".codex");
     const trackerDir = path.join(tmp, ".tokentracker", "tracker");
     const binDir = path.join(tmp, ".tokentracker", "bin");
@@ -418,8 +989,7 @@ test("serve-time Codex notify repair clears stale backup when active notify is a
     assert.doesNotMatch(restored, /old-notify/);
   } finally {
     process.stdout.write = prevWrite;
-    if (prevHome === undefined) delete process.env.HOME;
-    else process.env.HOME = prevHome;
+    restoreHome();
     if (prevCodexHome === undefined) delete process.env.CODEX_HOME;
     else process.env.CODEX_HOME = prevCodexHome;
     await fs.rm(tmp, { recursive: true, force: true });
@@ -523,14 +1093,14 @@ test("notify handler still chains normal original notify commands", async () => 
 
 test("init preserves existing config fields and custom URLs", async () => {
   const tmp = await fs.mkdtemp(path.join(os.tmpdir(), "tokentracker-init-config-"));
-  const prevHome = process.env.HOME;
+  let restoreHome = () => {};
   const prevCodexHome = process.env.CODEX_HOME;
   const prevToken = process.env.TOKENTRACKER_DEVICE_TOKEN;
   const prevOpencodeConfigDir = process.env.OPENCODE_CONFIG_DIR;
   const prevWrite = process.stdout.write;
 
   try {
-    process.env.HOME = tmp;
+    restoreHome = withHome(tmp);
     process.env.CODEX_HOME = path.join(tmp, ".codex");
     delete process.env.TOKENTRACKER_DEVICE_TOKEN;
     process.env.OPENCODE_CONFIG_DIR = path.join(tmp, ".config", "opencode");
@@ -566,8 +1136,7 @@ test("init preserves existing config fields and custom URLs", async () => {
     assert.equal(config.customFlag, true);
   } finally {
     process.stdout.write = prevWrite;
-    if (prevHome === undefined) delete process.env.HOME;
-    else process.env.HOME = prevHome;
+    restoreHome();
     if (prevCodexHome === undefined) delete process.env.CODEX_HOME;
     else process.env.CODEX_HOME = prevCodexHome;
     if (prevToken === undefined) delete process.env.TOKENTRACKER_DEVICE_TOKEN;
@@ -580,14 +1149,19 @@ test("init preserves existing config fields and custom URLs", async () => {
 
 test("init then uninstall restores original Codex notify (when pre-existing notify exists)", async () => {
   const tmp = await fs.mkdtemp(path.join(os.tmpdir(), "tokentracker-init-uninstall-"));
-  const prevHome = process.env.HOME;
+  let restoreHome = () => {};
   const prevCodexHome = process.env.CODEX_HOME;
   const prevToken = process.env.TOKENTRACKER_DEVICE_TOKEN;
   const prevOpencodeConfigDir = process.env.OPENCODE_CONFIG_DIR;
   const prevWrite = process.stdout.write;
 
   try {
-    process.env.HOME = tmp;
+    restoreHome = withHome(tmp);
+    // This case is the one that verifies init actually runs the first sync (it
+    // asserts cursors.json is written), so opt back into the real runtime copy +
+    // first sync that the file-level skips otherwise disable.
+    delete process.env.TOKENTRACKER_SKIP_LOCAL_RUNTIME_COPY;
+    delete process.env.TOKENTRACKER_SKIP_FIRST_SYNC;
     process.env.CODEX_HOME = path.join(tmp, ".codex-alt");
     delete process.env.TOKENTRACKER_DEVICE_TOKEN;
     process.env.OPENCODE_CONFIG_DIR = path.join(tmp, ".config", "opencode");
@@ -622,28 +1196,29 @@ test("init then uninstall restores original Codex notify (when pre-existing noti
     await assert.rejects(fs.stat(notifyHandlerPath), /ENOENT/);
   } finally {
     process.stdout.write = prevWrite;
-    if (prevHome === undefined) delete process.env.HOME;
-    else process.env.HOME = prevHome;
+    restoreHome();
     if (prevCodexHome === undefined) delete process.env.CODEX_HOME;
     else process.env.CODEX_HOME = prevCodexHome;
     if (prevToken === undefined) delete process.env.TOKENTRACKER_DEVICE_TOKEN;
     else process.env.TOKENTRACKER_DEVICE_TOKEN = prevToken;
     if (prevOpencodeConfigDir === undefined) delete process.env.OPENCODE_CONFIG_DIR;
     else process.env.OPENCODE_CONFIG_DIR = prevOpencodeConfigDir;
+    process.env.TOKENTRACKER_SKIP_LOCAL_RUNTIME_COPY = "1";
+    process.env.TOKENTRACKER_SKIP_FIRST_SYNC = "1";
     await fs.rm(tmp, { recursive: true, force: true });
   }
 });
 
 test("init refreshes stale Codex backup when current notify is external", async () => {
   const tmp = await fs.mkdtemp(path.join(os.tmpdir(), "tokentracker-init-refresh-backup-"));
-  const prevHome = process.env.HOME;
+  let restoreHome = () => {};
   const prevCodexHome = process.env.CODEX_HOME;
   const prevToken = process.env.TOKENTRACKER_DEVICE_TOKEN;
   const prevOpencodeConfigDir = process.env.OPENCODE_CONFIG_DIR;
   const prevWrite = process.stdout.write;
 
   try {
-    process.env.HOME = tmp;
+    restoreHome = withHome(tmp);
     process.env.CODEX_HOME = path.join(tmp, ".codex");
     delete process.env.TOKENTRACKER_DEVICE_TOKEN;
     process.env.OPENCODE_CONFIG_DIR = path.join(tmp, ".config", "opencode");
@@ -675,8 +1250,7 @@ test("init refreshes stale Codex backup when current notify is external", async 
     assert.doesNotMatch(restored, /old-notify/);
   } finally {
     process.stdout.write = prevWrite;
-    if (prevHome === undefined) delete process.env.HOME;
-    else process.env.HOME = prevHome;
+    restoreHome();
     if (prevCodexHome === undefined) delete process.env.CODEX_HOME;
     else process.env.CODEX_HOME = prevCodexHome;
     if (prevToken === undefined) delete process.env.TOKENTRACKER_DEVICE_TOKEN;
@@ -689,14 +1263,14 @@ test("init refreshes stale Codex backup when current notify is external", async 
 
 test("init clears stale Codex backup when current notify is absent", async () => {
   const tmp = await fs.mkdtemp(path.join(os.tmpdir(), "tokentracker-init-clear-backup-"));
-  const prevHome = process.env.HOME;
+  let restoreHome = () => {};
   const prevCodexHome = process.env.CODEX_HOME;
   const prevToken = process.env.TOKENTRACKER_DEVICE_TOKEN;
   const prevOpencodeConfigDir = process.env.OPENCODE_CONFIG_DIR;
   const prevWrite = process.stdout.write;
 
   try {
-    process.env.HOME = tmp;
+    restoreHome = withHome(tmp);
     process.env.CODEX_HOME = path.join(tmp, ".codex");
     delete process.env.TOKENTRACKER_DEVICE_TOKEN;
     process.env.OPENCODE_CONFIG_DIR = path.join(tmp, ".config", "opencode");
@@ -727,8 +1301,7 @@ test("init clears stale Codex backup when current notify is absent", async () =>
     assert.doesNotMatch(restored, /old-notify/);
   } finally {
     process.stdout.write = prevWrite;
-    if (prevHome === undefined) delete process.env.HOME;
-    else process.env.HOME = prevHome;
+    restoreHome();
     if (prevCodexHome === undefined) delete process.env.CODEX_HOME;
     else process.env.CODEX_HOME = prevCodexHome;
     if (prevToken === undefined) delete process.env.TOKENTRACKER_DEVICE_TOKEN;
@@ -753,14 +1326,14 @@ test("opencode config exports plugin constants", () => {
 
 test("init then uninstall removes notify when none existed", async () => {
   const tmp = await fs.mkdtemp(path.join(os.tmpdir(), "tokentracker-init-uninstall-"));
-  const prevHome = process.env.HOME;
+  let restoreHome = () => {};
   const prevCodexHome = process.env.CODEX_HOME;
   const prevToken = process.env.TOKENTRACKER_DEVICE_TOKEN;
   const prevOpencodeConfigDir = process.env.OPENCODE_CONFIG_DIR;
   const prevWrite = process.stdout.write;
 
   try {
-    process.env.HOME = tmp;
+    restoreHome = withHome(tmp);
     process.env.CODEX_HOME = path.join(tmp, ".codex");
     delete process.env.TOKENTRACKER_DEVICE_TOKEN;
     process.env.OPENCODE_CONFIG_DIR = path.join(tmp, ".config", "opencode");
@@ -784,8 +1357,7 @@ test("init then uninstall removes notify when none existed", async () => {
     );
   } finally {
     process.stdout.write = prevWrite;
-    if (prevHome === undefined) delete process.env.HOME;
-    else process.env.HOME = prevHome;
+    restoreHome();
     if (prevCodexHome === undefined) delete process.env.CODEX_HOME;
     else process.env.CODEX_HOME = prevCodexHome;
     if (prevToken === undefined) delete process.env.TOKENTRACKER_DEVICE_TOKEN;
@@ -798,14 +1370,14 @@ test("init then uninstall removes notify when none existed", async () => {
 
 test("uninstall does not restore stale backup over active third-party Codex notify", async () => {
   const tmp = await fs.mkdtemp(path.join(os.tmpdir(), "tokentracker-init-uninstall-"));
-  const prevHome = process.env.HOME;
+  let restoreHome = () => {};
   const prevCodexHome = process.env.CODEX_HOME;
   const prevToken = process.env.TOKENTRACKER_DEVICE_TOKEN;
   const prevOpencodeConfigDir = process.env.OPENCODE_CONFIG_DIR;
   const prevWrite = process.stdout.write;
 
   try {
-    process.env.HOME = tmp;
+    restoreHome = withHome(tmp);
     process.env.CODEX_HOME = path.join(tmp, ".codex");
     delete process.env.TOKENTRACKER_DEVICE_TOKEN;
     process.env.OPENCODE_CONFIG_DIR = path.join(tmp, ".config", "opencode");
@@ -828,8 +1400,7 @@ test("uninstall does not restore stale backup over active third-party Codex noti
     assert.equal(restored, 'notify = ["third-party-notify", "new"]\n');
   } finally {
     process.stdout.write = prevWrite;
-    if (prevHome === undefined) delete process.env.HOME;
-    else process.env.HOME = prevHome;
+    restoreHome();
     if (prevCodexHome === undefined) delete process.env.CODEX_HOME;
     else process.env.CODEX_HOME = prevCodexHome;
     if (prevToken === undefined) delete process.env.TOKENTRACKER_DEVICE_TOKEN;
@@ -842,7 +1413,7 @@ test("uninstall does not restore stale backup over active third-party Codex noti
 
 test("init skips Codex notify when config is missing", async () => {
   const tmp = await fs.mkdtemp(path.join(os.tmpdir(), "tokentracker-init-uninstall-"));
-  const prevHome = process.env.HOME;
+  let restoreHome = () => {};
   const prevCodexHome = process.env.CODEX_HOME;
   const prevToken = process.env.TOKENTRACKER_DEVICE_TOKEN;
   const prevOpencodeConfigDir = process.env.OPENCODE_CONFIG_DIR;
@@ -850,7 +1421,7 @@ test("init skips Codex notify when config is missing", async () => {
   const prevWrite = process.stdout.write;
 
   try {
-    process.env.HOME = tmp;
+    restoreHome = withHome(tmp);
     process.env.CODEX_HOME = path.join(tmp, ".codex");
     process.env.GEMINI_HOME = path.join(tmp, ".gemini");
     delete process.env.TOKENTRACKER_DEVICE_TOKEN;
@@ -863,8 +1434,7 @@ test("init skips Codex notify when config is missing", async () => {
     await assert.rejects(fs.stat(codexConfigPath), /ENOENT/);
   } finally {
     process.stdout.write = prevWrite;
-    if (prevHome === undefined) delete process.env.HOME;
-    else process.env.HOME = prevHome;
+    restoreHome();
     if (prevCodexHome === undefined) delete process.env.CODEX_HOME;
     else process.env.CODEX_HOME = prevCodexHome;
     if (prevToken === undefined) delete process.env.TOKENTRACKER_DEVICE_TOKEN;
@@ -879,7 +1449,7 @@ test("init skips Codex notify when config is missing", async () => {
 
 test("init then uninstall restores original Every Code notify (when config exists)", async () => {
   const tmp = await fs.mkdtemp(path.join(os.tmpdir(), "tokentracker-init-uninstall-"));
-  const prevHome = process.env.HOME;
+  let restoreHome = () => {};
   const prevCodexHome = process.env.CODEX_HOME;
   const prevCodeHome = process.env.CODE_HOME;
   const prevToken = process.env.TOKENTRACKER_DEVICE_TOKEN;
@@ -887,7 +1457,7 @@ test("init then uninstall restores original Every Code notify (when config exist
   const prevWrite = process.stdout.write;
 
   try {
-    process.env.HOME = tmp;
+    restoreHome = withHome(tmp);
     process.env.CODEX_HOME = path.join(tmp, ".codex");
     process.env.CODE_HOME = path.join(tmp, ".code");
     delete process.env.TOKENTRACKER_DEVICE_TOKEN;
@@ -921,8 +1491,7 @@ test("init then uninstall restores original Every Code notify (when config exist
     );
   } finally {
     process.stdout.write = prevWrite;
-    if (prevHome === undefined) delete process.env.HOME;
-    else process.env.HOME = prevHome;
+    restoreHome();
     if (prevCodexHome === undefined) delete process.env.CODEX_HOME;
     else process.env.CODEX_HOME = prevCodexHome;
     if (prevCodeHome === undefined) delete process.env.CODE_HOME;
@@ -937,7 +1506,7 @@ test("init then uninstall restores original Every Code notify (when config exist
 
 test("init clears stale Every Code backup when current notify is absent", async () => {
   const tmp = await fs.mkdtemp(path.join(os.tmpdir(), "tokentracker-init-uninstall-"));
-  const prevHome = process.env.HOME;
+  let restoreHome = () => {};
   const prevCodexHome = process.env.CODEX_HOME;
   const prevCodeHome = process.env.CODE_HOME;
   const prevToken = process.env.TOKENTRACKER_DEVICE_TOKEN;
@@ -945,7 +1514,7 @@ test("init clears stale Every Code backup when current notify is absent", async 
   const prevWrite = process.stdout.write;
 
   try {
-    process.env.HOME = tmp;
+    restoreHome = withHome(tmp);
     process.env.CODEX_HOME = path.join(tmp, ".codex");
     process.env.CODE_HOME = path.join(tmp, ".code");
     delete process.env.TOKENTRACKER_DEVICE_TOKEN;
@@ -981,8 +1550,7 @@ test("init clears stale Every Code backup when current notify is absent", async 
     assert.doesNotMatch(restored, /old-code-notify/);
   } finally {
     process.stdout.write = prevWrite;
-    if (prevHome === undefined) delete process.env.HOME;
-    else process.env.HOME = prevHome;
+    restoreHome();
     if (prevCodexHome === undefined) delete process.env.CODEX_HOME;
     else process.env.CODEX_HOME = prevCodexHome;
     if (prevCodeHome === undefined) delete process.env.CODE_HOME;
@@ -997,7 +1565,7 @@ test("init clears stale Every Code backup when current notify is absent", async 
 
 test("init refreshes stale Every Code backup when current notify is external", async () => {
   const tmp = await fs.mkdtemp(path.join(os.tmpdir(), "tokentracker-init-uninstall-"));
-  const prevHome = process.env.HOME;
+  let restoreHome = () => {};
   const prevCodexHome = process.env.CODEX_HOME;
   const prevCodeHome = process.env.CODE_HOME;
   const prevToken = process.env.TOKENTRACKER_DEVICE_TOKEN;
@@ -1005,7 +1573,7 @@ test("init refreshes stale Every Code backup when current notify is external", a
   const prevWrite = process.stdout.write;
 
   try {
-    process.env.HOME = tmp;
+    restoreHome = withHome(tmp);
     process.env.CODEX_HOME = path.join(tmp, ".codex");
     process.env.CODE_HOME = path.join(tmp, ".code");
     delete process.env.TOKENTRACKER_DEVICE_TOKEN;
@@ -1041,8 +1609,7 @@ test("init refreshes stale Every Code backup when current notify is external", a
     assert.doesNotMatch(restored, /old-code-notify/);
   } finally {
     process.stdout.write = prevWrite;
-    if (prevHome === undefined) delete process.env.HOME;
-    else process.env.HOME = prevHome;
+    restoreHome();
     if (prevCodexHome === undefined) delete process.env.CODEX_HOME;
     else process.env.CODEX_HOME = prevCodexHome;
     if (prevCodeHome === undefined) delete process.env.CODE_HOME;
@@ -1057,7 +1624,7 @@ test("init refreshes stale Every Code backup when current notify is external", a
 
 test("init skips Every Code notify when config is missing", async () => {
   const tmp = await fs.mkdtemp(path.join(os.tmpdir(), "tokentracker-init-uninstall-"));
-  const prevHome = process.env.HOME;
+  let restoreHome = () => {};
   const prevCodexHome = process.env.CODEX_HOME;
   const prevCodeHome = process.env.CODE_HOME;
   const prevToken = process.env.TOKENTRACKER_DEVICE_TOKEN;
@@ -1065,7 +1632,7 @@ test("init skips Every Code notify when config is missing", async () => {
   const prevWrite = process.stdout.write;
 
   try {
-    process.env.HOME = tmp;
+    restoreHome = withHome(tmp);
     process.env.CODEX_HOME = path.join(tmp, ".codex");
     process.env.CODE_HOME = path.join(tmp, ".code");
     delete process.env.TOKENTRACKER_DEVICE_TOKEN;
@@ -1083,8 +1650,7 @@ test("init skips Every Code notify when config is missing", async () => {
     await assert.rejects(fs.stat(codeConfigPath), /ENOENT/);
   } finally {
     process.stdout.write = prevWrite;
-    if (prevHome === undefined) delete process.env.HOME;
-    else process.env.HOME = prevHome;
+    restoreHome();
     if (prevCodexHome === undefined) delete process.env.CODEX_HOME;
     else process.env.CODEX_HOME = prevCodexHome;
     if (prevCodeHome === undefined) delete process.env.CODE_HOME;
@@ -1099,14 +1665,14 @@ test("init skips Every Code notify when config is missing", async () => {
 
 test("uninstall skips notify restore when no backup and notify not installed", async () => {
   const tmp = await fs.mkdtemp(path.join(os.tmpdir(), "tokentracker-init-uninstall-"));
-  const prevHome = process.env.HOME;
+  let restoreHome = () => {};
   const prevCodexHome = process.env.CODEX_HOME;
   const prevCodeHome = process.env.CODE_HOME;
   const prevOpencodeConfigDir = process.env.OPENCODE_CONFIG_DIR;
   const prevWrite = process.stdout.write;
 
   try {
-    process.env.HOME = tmp;
+    restoreHome = withHome(tmp);
     process.env.CODEX_HOME = path.join(tmp, ".codex");
     process.env.CODE_HOME = path.join(tmp, ".code");
     process.env.OPENCODE_CONFIG_DIR = path.join(tmp, ".config", "opencode");
@@ -1127,8 +1693,7 @@ test("uninstall skips notify restore when no backup and notify not installed", a
     assert.ok(codeAfter.includes('notify = ["echo", "custom-code"]'));
   } finally {
     process.stdout.write = prevWrite;
-    if (prevHome === undefined) delete process.env.HOME;
-    else process.env.HOME = prevHome;
+    restoreHome();
     if (prevCodexHome === undefined) delete process.env.CODEX_HOME;
     else process.env.CODEX_HOME = prevCodexHome;
     if (prevCodeHome === undefined) delete process.env.CODE_HOME;
@@ -1141,12 +1706,12 @@ test("uninstall skips notify restore when no backup and notify not installed", a
 
 test("uninstall removes Grok Build hook and handler", async () => {
   const tmp = await fs.mkdtemp(path.join(os.tmpdir(), "tokentracker-grok-uninstall-"));
-  const prevHome = process.env.HOME;
+  let restoreHome = () => {};
   const prevGrokHome = process.env.GROK_HOME;
   const prevWrite = process.stdout.write;
 
   try {
-    process.env.HOME = tmp;
+    restoreHome = withHome(tmp);
     process.env.GROK_HOME = path.join(tmp, ".grok");
     const trackerDir = path.join(tmp, ".tokentracker", "tracker");
     const hookPath = path.join(process.env.GROK_HOME, "hooks", GROK_HOOK_FILENAME);
@@ -1178,8 +1743,7 @@ test("uninstall removes Grok Build hook and handler", async () => {
     await assert.rejects(fs.stat(legacyHandlerPath), /ENOENT/);
   } finally {
     process.stdout.write = prevWrite;
-    if (prevHome === undefined) delete process.env.HOME;
-    else process.env.HOME = prevHome;
+    restoreHome();
     if (prevGrokHome === undefined) delete process.env.GROK_HOME;
     else process.env.GROK_HOME = prevGrokHome;
     await fs.rm(tmp, { recursive: true, force: true });
@@ -1188,14 +1752,14 @@ test("uninstall removes Grok Build hook and handler", async () => {
 
 test("init then uninstall manages Claude hooks without removing existing hooks", async () => {
   const tmp = await fs.mkdtemp(path.join(os.tmpdir(), "tokentracker-init-uninstall-"));
-  const prevHome = process.env.HOME;
+  let restoreHome = () => {};
   const prevCodexHome = process.env.CODEX_HOME;
   const prevToken = process.env.TOKENTRACKER_DEVICE_TOKEN;
   const prevOpencodeConfigDir = process.env.OPENCODE_CONFIG_DIR;
   const prevWrite = process.stdout.write;
 
   try {
-    process.env.HOME = tmp;
+    restoreHome = withHome(tmp);
     process.env.CODEX_HOME = path.join(tmp, ".codex");
     delete process.env.TOKENTRACKER_DEVICE_TOKEN;
     process.env.OPENCODE_CONFIG_DIR = path.join(tmp, ".config", "opencode");
@@ -1232,6 +1796,10 @@ test("init then uninstall manages Claude hooks without removing existing hooks",
       .map((h) => h?.command);
     assert.ok(allCommands.includes(existingCommand), "expected existing Claude hook to remain");
     assert.ok(allCommands.includes(hookCommand), "expected tracker Claude hook to be added");
+    const stopCommands = (installed?.hooks?.Stop || [])
+      .flatMap((entry) => (Array.isArray(entry?.hooks) ? entry.hooks : [entry]))
+      .map((h) => h?.command);
+    assert.ok(stopCommands.includes(hookCommand), "expected tracker Claude Stop hook to be added");
 
     await cmdUninstall([]);
 
@@ -1249,10 +1817,16 @@ test("init then uninstall manages Claude hooks without removing existing hooks",
       !restoredCommands.includes(hookCommand),
       "expected tracker Claude hook to be removed",
     );
+    const restoredStopCommands = (restored?.hooks?.Stop || [])
+      .flatMap((entry) => (Array.isArray(entry?.hooks) ? entry.hooks : [entry]))
+      .map((h) => h?.command);
+    assert.ok(
+      !restoredStopCommands.includes(hookCommand),
+      "expected tracker Claude Stop hook to be removed",
+    );
   } finally {
     process.stdout.write = prevWrite;
-    if (prevHome === undefined) delete process.env.HOME;
-    else process.env.HOME = prevHome;
+    restoreHome();
     if (prevCodexHome === undefined) delete process.env.CODEX_HOME;
     else process.env.CODEX_HOME = prevCodexHome;
     if (prevToken === undefined) delete process.env.TOKENTRACKER_DEVICE_TOKEN;
@@ -1265,7 +1839,7 @@ test("init then uninstall manages Claude hooks without removing existing hooks",
 
 test("init then uninstall manages Gemini hooks without removing existing hooks", async () => {
   const tmp = await fs.mkdtemp(path.join(os.tmpdir(), "tokentracker-init-uninstall-"));
-  const prevHome = process.env.HOME;
+  let restoreHome = () => {};
   const prevCodexHome = process.env.CODEX_HOME;
   const prevToken = process.env.TOKENTRACKER_DEVICE_TOKEN;
   const prevOpencodeConfigDir = process.env.OPENCODE_CONFIG_DIR;
@@ -1273,7 +1847,7 @@ test("init then uninstall manages Gemini hooks without removing existing hooks",
   const prevWrite = process.stdout.write;
 
   try {
-    process.env.HOME = tmp;
+    restoreHome = withHome(tmp);
     process.env.CODEX_HOME = path.join(tmp, ".codex");
     process.env.GEMINI_HOME = path.join(tmp, ".gemini");
     delete process.env.TOKENTRACKER_DEVICE_TOKEN;
@@ -1338,8 +1912,7 @@ test("init then uninstall manages Gemini hooks without removing existing hooks",
     );
   } finally {
     process.stdout.write = prevWrite;
-    if (prevHome === undefined) delete process.env.HOME;
-    else process.env.HOME = prevHome;
+    restoreHome();
     if (prevCodexHome === undefined) delete process.env.CODEX_HOME;
     else process.env.CODEX_HOME = prevCodexHome;
     if (prevToken === undefined) delete process.env.TOKENTRACKER_DEVICE_TOKEN;
@@ -1354,7 +1927,7 @@ test("init then uninstall manages Gemini hooks without removing existing hooks",
 
 test("init skips Gemini hooks when config directory is missing", async () => {
   const tmp = await fs.mkdtemp(path.join(os.tmpdir(), "tokentracker-init-uninstall-"));
-  const prevHome = process.env.HOME;
+  let restoreHome = () => {};
   const prevCodexHome = process.env.CODEX_HOME;
   const prevToken = process.env.TOKENTRACKER_DEVICE_TOKEN;
   const prevOpencodeConfigDir = process.env.OPENCODE_CONFIG_DIR;
@@ -1362,7 +1935,7 @@ test("init skips Gemini hooks when config directory is missing", async () => {
   const prevWrite = process.stdout.write;
 
   try {
-    process.env.HOME = tmp;
+    restoreHome = withHome(tmp);
     process.env.CODEX_HOME = path.join(tmp, ".codex");
     process.env.GEMINI_HOME = path.join(tmp, ".gemini-missing");
     delete process.env.TOKENTRACKER_DEVICE_TOKEN;
@@ -1378,8 +1951,7 @@ test("init skips Gemini hooks when config directory is missing", async () => {
     await assert.rejects(fs.stat(process.env.GEMINI_HOME), /ENOENT/);
   } finally {
     process.stdout.write = prevWrite;
-    if (prevHome === undefined) delete process.env.HOME;
-    else process.env.HOME = prevHome;
+    restoreHome();
     if (prevCodexHome === undefined) delete process.env.CODEX_HOME;
     else process.env.CODEX_HOME = prevCodexHome;
     if (prevToken === undefined) delete process.env.TOKENTRACKER_DEVICE_TOKEN;
@@ -1394,7 +1966,7 @@ test("init skips Gemini hooks when config directory is missing", async () => {
 
 test("init creates Gemini settings when directory exists but file is missing", async () => {
   const tmp = await fs.mkdtemp(path.join(os.tmpdir(), "tokentracker-init-uninstall-"));
-  const prevHome = process.env.HOME;
+  let restoreHome = () => {};
   const prevCodexHome = process.env.CODEX_HOME;
   const prevToken = process.env.TOKENTRACKER_DEVICE_TOKEN;
   const prevOpencodeConfigDir = process.env.OPENCODE_CONFIG_DIR;
@@ -1402,7 +1974,7 @@ test("init creates Gemini settings when directory exists but file is missing", a
   const prevWrite = process.stdout.write;
 
   try {
-    process.env.HOME = tmp;
+    restoreHome = withHome(tmp);
     process.env.CODEX_HOME = path.join(tmp, ".codex");
     process.env.GEMINI_HOME = path.join(tmp, ".gemini");
     delete process.env.TOKENTRACKER_DEVICE_TOKEN;
@@ -1428,8 +2000,7 @@ test("init creates Gemini settings when directory exists but file is missing", a
     assert.ok(hasTracker, "expected tracker Gemini hook to be created in settings.json");
   } finally {
     process.stdout.write = prevWrite;
-    if (prevHome === undefined) delete process.env.HOME;
-    else process.env.HOME = prevHome;
+    restoreHome();
     if (prevCodexHome === undefined) delete process.env.CODEX_HOME;
     else process.env.CODEX_HOME = prevCodexHome;
     if (prevToken === undefined) delete process.env.TOKENTRACKER_DEVICE_TOKEN;
@@ -1444,14 +2015,14 @@ test("init creates Gemini settings when directory exists but file is missing", a
 
 test("init then uninstall manages Opencode plugin without removing other plugins", async () => {
   const tmp = await fs.mkdtemp(path.join(os.tmpdir(), "tokentracker-init-uninstall-"));
-  const prevHome = process.env.HOME;
+  let restoreHome = () => {};
   const prevCodexHome = process.env.CODEX_HOME;
   const prevToken = process.env.TOKENTRACKER_DEVICE_TOKEN;
   const prevOpencodeConfigDir = process.env.OPENCODE_CONFIG_DIR;
   const prevWrite = process.stdout.write;
 
   try {
-    process.env.HOME = tmp;
+    restoreHome = withHome(tmp);
     process.env.CODEX_HOME = path.join(tmp, ".codex");
     delete process.env.TOKENTRACKER_DEVICE_TOKEN;
     process.env.OPENCODE_CONFIG_DIR = path.join(tmp, ".config", "opencode");
@@ -1480,8 +2051,7 @@ test("init then uninstall manages Opencode plugin without removing other plugins
     assert.ok(existing.includes("existing"));
   } finally {
     process.stdout.write = prevWrite;
-    if (prevHome === undefined) delete process.env.HOME;
-    else process.env.HOME = prevHome;
+    restoreHome();
     if (prevCodexHome === undefined) delete process.env.CODEX_HOME;
     else process.env.CODEX_HOME = prevCodexHome;
     if (prevToken === undefined) delete process.env.TOKENTRACKER_DEVICE_TOKEN;
@@ -1494,14 +2064,14 @@ test("init then uninstall manages Opencode plugin without removing other plugins
 
 test("init installs Opencode plugin when config dir is missing", async () => {
   const tmp = await fs.mkdtemp(path.join(os.tmpdir(), "tokentracker-init-uninstall-"));
-  const prevHome = process.env.HOME;
+  let restoreHome = () => {};
   const prevCodexHome = process.env.CODEX_HOME;
   const prevToken = process.env.TOKENTRACKER_DEVICE_TOKEN;
   const prevOpencodeConfigDir = process.env.OPENCODE_CONFIG_DIR;
   const prevWrite = process.stdout.write;
 
   try {
-    process.env.HOME = tmp;
+    restoreHome = withHome(tmp);
     process.env.CODEX_HOME = path.join(tmp, ".codex");
     delete process.env.TOKENTRACKER_DEVICE_TOKEN;
     process.env.OPENCODE_CONFIG_DIR = path.join(tmp, ".config", "opencode");
@@ -1518,8 +2088,7 @@ test("init installs Opencode plugin when config dir is missing", async () => {
     assert.match(installed, /TOKENTRACKER_PLUGIN/);
   } finally {
     process.stdout.write = prevWrite;
-    if (prevHome === undefined) delete process.env.HOME;
-    else process.env.HOME = prevHome;
+    restoreHome();
     if (prevCodexHome === undefined) delete process.env.CODEX_HOME;
     else process.env.CODEX_HOME = prevCodexHome;
     if (prevToken === undefined) delete process.env.TOKENTRACKER_DEVICE_TOKEN;

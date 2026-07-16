@@ -2,15 +2,10 @@ import React, { useMemo, useState } from "react";
 import { Laptop, Monitor, MonitorSmartphone, Pencil, Check, X } from "lucide-react";
 import { Card } from "../../components";
 import { copy } from "../../../lib/copy";
-import { formatCompactNumber } from "../../../lib/format";
+import { useTokenFormat } from "../../../hooks/useTokenFormat.js";
 import { formatDeviceLabel } from "../../../lib/device-label";
+import { formatProviderDisplayName } from "../../../lib/provider-display";
 import { ProviderIcon } from "./ProviderIcon";
-
-// "cursor" -> "Cursor" (account-level source rows carry a raw source key).
-function formatSourceLabel(source) {
-  const s = String(source || "");
-  return s.charAt(0).toUpperCase() + s.slice(1);
-}
 
 const DOT_DIVIDER = " · ";
 const PCT_SIGN = "%";
@@ -26,6 +21,7 @@ function PlatformIcon({ platform, className }) {
 }
 
 export function DeviceUsageCard({ devices = [], accountSources = [], selectedDeviceId = "", onSelectDevice, onRenameDevice }) {
+  const { formatTokens, formatTokensTooltip } = useTokenFormat();
   const [editingId, setEditingId] = useState("");
   const [draft, setDraft] = useState("");
   const [saving, setSaving] = useState(false);
@@ -221,11 +217,12 @@ export function DeviceUsageCard({ devices = [], accountSources = [], selectedDev
                         </span>
                       </div>
                       <span
+                        title={formatTokensTooltip(tokens)}
                         className={`shrink-0 text-[13px] font-semibold tabular-nums text-oai-black dark:text-oai-white transition-opacity duration-150 ${
                           canRename ? "group-hover:opacity-0" : ""
                         }`}
                       >
-                        {formatCompactNumber(tokens)}
+                        {formatTokens(tokens)}
                         <span className="text-oai-gray-400 dark:text-oai-gray-500 font-normal">
                           {DOT_DIVIDER}
                           {percent}
@@ -287,14 +284,17 @@ export function DeviceUsageCard({ devices = [], accountSources = [], selectedDev
                     <ProviderIcon provider={s.source} size={14} />
                   </span>
                   <span className="block truncate text-[13px] font-medium text-oai-black dark:text-oai-white">
-                    {formatSourceLabel(s.source)}
+                    {formatProviderDisplayName(s.source)}
                   </span>
                   <span className="shrink-0 text-[10px] uppercase tracking-wide text-oai-gray-400 dark:text-oai-gray-500">
                     {copy("dashboard.device_card.account_scope")}
                   </span>
                 </div>
-                <span className="shrink-0 text-[13px] font-semibold tabular-nums text-oai-black dark:text-oai-white">
-                  {formatCompactNumber(tokens)}
+                <span
+                  title={formatTokensTooltip(tokens)}
+                  className="shrink-0 text-[13px] font-semibold tabular-nums text-oai-black dark:text-oai-white"
+                >
+                  {formatTokens(tokens)}
                   <span className="text-oai-gray-400 dark:text-oai-gray-500 font-normal">
                     {DOT_DIVIDER}
                     {percent}

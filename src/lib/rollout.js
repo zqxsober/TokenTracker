@@ -172,6 +172,7 @@ async function parseRolloutIncremental({
   onProgress,
   source,
   publicRepoResolver,
+  diagnostics,
 }) {
   await ensureDir(path.dirname(queuePath));
   let filesProcessed = 0;
@@ -189,6 +190,7 @@ async function parseRolloutIncremental({
   const projectFreshnessNowMs = Date.now();
   const touchedBuckets = new Set();
   const defaultSource = normalizeSourceInput(source) || DEFAULT_SOURCE;
+  const syncDiagnostics = diagnostics && typeof diagnostics === "object" ? diagnostics : null;
 
   if (!cursors.files || typeof cursors.files !== "object") {
     cursors.files = {};
@@ -199,7 +201,108 @@ async function parseRolloutIncremental({
   // external rewrite of a session file (Codex-Manager's atomic provider-patch on
   // account switch, issue #187) cannot re-count already-counted events.
   const prevCodexHashes = Array.isArray(cursors?.codexHashes) ? cursors.codexHashes : [];
-  const seenCodexEvents = new Set(prevCodexHashes);
+  if (!Array.isArray(cursors.codexHashes)) cursors.codexHashes = prevCodexHashes;
+  let seenCodexEvents = null;
+  let newCodexEventKeys = null;
+  let newCodexEventKeySet = null;
+  let appendOnlyCodexEvents = null;
+  let historicalCodexEvents = null;
+  let cursorSessionPaths = null;
+  if (syncDiagnostics) {
+    const codexParseCandidates = (Array.isArray(rolloutFiles) ? rolloutFiles : []).reduce((count, entry) => {
+      const entrySource = typeof entry === "string"
+        ? defaultSource
+        : normalizeSourceInput(entry?.source) || defaultSource;
+      return count + (entrySource === DEFAULT_SOURCE ? 1 : 0);
+    }, 0);
+    const discoveredRollouts = Number(syncDiagnostics.discovered_rollouts);
+    const cursorKeys = Number(syncDiagnostics.cursor_keys);
+    const coldSkipped = Number(syncDiagnostics.cold_skipped);
+    const parseCandidates = Number(syncDiagnostics.parse_candidates);
+    Object.assign(syncDiagnostics, {
+      discovered_rollouts: Number.isFinite(discoveredRollouts) ? discoveredRollouts : codexParseCandidates,
+      cursor_keys: Number.isFinite(cursorKeys) ? cursorKeys : Object.keys(cursors.files).length,
+      parse_candidates: Number.isFinite(parseCandidates) ? parseCandidates : codexParseCandidates,
+      stat_candidates: 0,
+      cold_skipped: Number.isFinite(coldSkipped) ? coldSkipped : 0,
+      content_files_read: 0,
+      hash_set_constructions: 0,
+      hash_array_materializations: 0,
+      hash_array_materialized_items: 0,
+      codex_hash_count: prevCodexHashes.length,
+    });
+  }
+  const ensureNewCodexEventKeys = () => {
+    if (!newCodexEventKeys) newCodexEventKeys = [];
+    if (!newCodexEventKeySet) newCodexEventKeySet = new Set();
+  };
+  const recordNewCodexEvent = (key) => {
+    ensureNewCodexEventKeys();
+    if (newCodexEventKeySet.has(key)) return;
+    newCodexEventKeySet.add(key);
+    newCodexEventKeys.push(key);
+    if (seenCodexEvents) seenCodexEvents.add(key);
+  };
+  const getAppendOnlyCodexEvents = () => {
+    if (!appendOnlyCodexEvents) {
+      appendOnlyCodexEvents = {
+        has(key) {
+          return Boolean(
+            newCodexEventKeySet?.has(key) ||
+            seenCodexEvents?.has(key)
+          );
+        },
+        add: recordNewCodexEvent,
+      };
+    }
+    return appendOnlyCodexEvents;
+  };
+  const getHistoricalCodexEvents = () => {
+    if (!seenCodexEvents) {
+      seenCodexEvents = new Set(prevCodexHashes);
+      for (const key of newCodexEventKeys || []) seenCodexEvents.add(key);
+      if (syncDiagnostics) syncDiagnostics.hash_set_constructions += 1;
+    }
+    if (!historicalCodexEvents) {
+      historicalCodexEvents = {
+        has: (key) => seenCodexEvents.has(key),
+        add: recordNewCodexEvent,
+      };
+    }
+    return historicalCodexEvents;
+  };
+  const getCursorSessionPaths = () => {
+    if (cursorSessionPaths) return cursorSessionPaths;
+    cursorSessionPaths = new Map();
+    for (const existingPath of Object.keys(cursors.files)) {
+      const sessionId = codexSessionIdFromPath(existingPath);
+      if (!sessionId) continue;
+      if (!cursorSessionPaths.has(sessionId)) cursorSessionPaths.set(sessionId, new Set());
+      cursorSessionPaths.get(sessionId).add(existingPath);
+    }
+    return cursorSessionPaths;
+  };
+  const needsHistoricalCodexDedup = ({
+    filePath,
+    prev,
+    sameInode,
+    truncated,
+    startOffset,
+    rebuildingBaseline,
+  }) => {
+    if (rebuildingBaseline) return true;
+    if (prev && (!sameInode || truncated)) return true;
+    if (sameInode && !truncated && startOffset > 0) return false;
+    if (prev?.lastTotal) return true;
+    const sessionId = codexSessionIdFromPath(filePath);
+    if (!sessionId) return true;
+    const knownPaths = getCursorSessionPaths().get(sessionId);
+    if (!knownPaths) return false;
+    for (const knownPath of knownPaths) {
+      if (knownPath !== filePath) return true;
+    }
+    return false;
+  };
 
   for (let idx = 0; idx < rolloutFiles.length; idx++) {
     const entry = rolloutFiles[idx];
@@ -209,6 +312,7 @@ async function parseRolloutIncremental({
       typeof entry === "string"
         ? defaultSource
         : normalizeSourceInput(entry?.source) || defaultSource;
+    if (syncDiagnostics && fileSource === DEFAULT_SOURCE) syncDiagnostics.stat_candidates += 1;
     const st = await fs.stat(filePath).catch(() => null);
     if (!st || !st.isFile()) continue;
 
@@ -218,8 +322,18 @@ async function parseRolloutIncremental({
     const sameInode = prev && prev.inode === inode;
     const prevOffset = sameInode ? prev.offset || 0 : 0;
     const truncated = sameInode && prevOffset > st.size;
-    const startOffset = sameInode && !truncated ? prevOffset : 0;
-    const lastTotal = sameInode && !truncated ? prev.lastTotal || null : null;
+    const rebuildingCodexBaseline = Boolean(
+      fileSource === DEFAULT_SOURCE &&
+      sameInode &&
+      !truncated &&
+      prevOffset > 0 &&
+      prevOffset < st.size &&
+      (!prev.lastTotal || typeof prev.lastTotal !== "object")
+    );
+    const startOffset = sameInode && !truncated && !rebuildingCodexBaseline ? prevOffset : 0;
+    const lastTotal = sameInode && !truncated && !rebuildingCodexBaseline
+      ? prev.lastTotal || null
+      : null;
     const lastModel = sameInode && !truncated ? prev.lastModel || null : null;
 
     const codexProjectFastPath = projectEnabled && fileSource === DEFAULT_SOURCE;
@@ -270,6 +384,21 @@ async function parseRolloutIncremental({
     const projectRef = projectContext?.projectRef || null;
     const projectKey = projectContext?.projectKey || null;
 
+    if (syncDiagnostics && !projectContextOnlyScan && fileSource === DEFAULT_SOURCE) {
+      syncDiagnostics.content_files_read += 1;
+    }
+    const codexEventTracker = fileSource === DEFAULT_SOURCE
+      ? (needsHistoricalCodexDedup({
+          filePath,
+          prev,
+          sameInode,
+          truncated,
+          startOffset,
+          rebuildingBaseline: rebuildingCodexBaseline,
+        })
+          ? getHistoricalCodexEvents
+          : getAppendOnlyCodexEvents)
+      : null;
     const result = projectContextOnlyScan
       ? await scanRolloutProjectFileContexts({
           filePath,
@@ -299,7 +428,7 @@ async function parseRolloutIncremental({
           publicRepoCache,
           publicRepoResolver,
           projectContext,
-          seenCodexEvents,
+          seenCodexEvents: codexEventTracker,
           sessionId: codexSessionIdFromPath(filePath),
         });
 
@@ -341,7 +470,12 @@ async function parseRolloutIncremental({
   const projectBucketsQueued = projectEnabled
     ? await enqueueTouchedProjectBuckets({ projectQueuePath, projectState, projectTouchedBuckets })
     : 0;
-  cursors.codexHashes = Array.from(seenCodexEvents);
+  for (const key of newCodexEventKeys || []) prevCodexHashes.push(key);
+  if (syncDiagnostics) {
+    syncDiagnostics.codex_hash_count = Array.isArray(cursors.codexHashes)
+      ? cursors.codexHashes.length
+      : prevCodexHashes.length;
+  }
   hourlyState.updatedAt = new Date().toISOString();
   cursors.hourly = hourlyState;
   if (projectState) {
@@ -359,8 +493,23 @@ async function filterColdCodexRolloutFiles({
   auditDue = false,
   nowMs = Date.now(),
   recentDays = DEFAULT_CODEX_COLD_SKIP_RECENT_DAYS,
+  diagnostics = null,
 } = {}) {
   const files = Array.isArray(rolloutFiles) ? rolloutFiles : [];
+  const syncDiagnostics = diagnostics && typeof diagnostics === "object" ? diagnostics : null;
+  const isCodexEntry = (entry) => (
+    typeof entry === "string" || (normalizeSourceInput(entry?.source) || DEFAULT_SOURCE) === DEFAULT_SOURCE
+  );
+  if (syncDiagnostics) {
+    const discoveredRollouts = files.reduce(
+      (count, entry) => count + (isCodexEntry(entry) ? 1 : 0),
+      0,
+    );
+    syncDiagnostics.discovered_rollouts = discoveredRollouts;
+    syncDiagnostics.cursor_keys = Object.keys(cursors?.files || {}).length;
+    syncDiagnostics.cold_skipped = 0;
+    syncDiagnostics.parse_candidates = discoveredRollouts;
+  }
   if (auditDue || !cursors?.files || typeof cursors.files !== "object") {
     return { rolloutFiles: files, skipped: 0 };
   }
@@ -414,6 +563,13 @@ async function filterColdCodexRolloutFiles({
     skipped += 1;
   }
 
+  if (syncDiagnostics) {
+    syncDiagnostics.cold_skipped = skipped;
+    syncDiagnostics.parse_candidates = out.reduce(
+      (count, entry) => count + (isCodexEntry(entry) ? 1 : 0),
+      0,
+    );
+  }
   return { rolloutFiles: out, skipped };
 }
 
@@ -960,15 +1116,26 @@ async function parseOpenclawIncremental({
   const cb = typeof onProgress === "function" ? onProgress : null;
   const files = Array.isArray(sessionFiles) ? sessionFiles : [];
   const totalFiles = files.length;
-  const hourlyState = normalizeHourlyState(cursors?.hourly);
+  const hourlyState = normalizeHourlyState(
+    cursors?.hourly ? structuredClone(cursors.hourly) : null,
+  );
   const projectEnabled = typeof projectQueuePath === "string" && projectQueuePath.length > 0;
-  const projectState = projectEnabled ? normalizeProjectState(cursors?.projectHourly) : null;
+  const projectState = projectEnabled
+    ? normalizeProjectState(
+        cursors?.projectHourly ? structuredClone(cursors.projectHourly) : null,
+      )
+    : null;
   const projectTouchedBuckets = projectEnabled ? new Set() : null;
   const touchedBuckets = new Set();
   const defaultSource = normalizeSourceInput(source) || "openclaw";
 
-  if (!cursors.files || typeof cursors.files !== "object") {
-    cursors.files = {};
+  const stagedFiles =
+    cursors.files && typeof cursors.files === "object"
+      ? { ...cursors.files }
+      : {};
+  const cursorKeys = new Map();
+  for (const existingKey of Object.keys(stagedFiles)) {
+    cursorKeys.set(openclawCursorKey(existingKey), existingKey);
   }
 
   for (let idx = 0; idx < files.length; idx++) {
@@ -979,32 +1146,129 @@ async function parseOpenclawIncremental({
       typeof entry === "string"
         ? defaultSource
         : normalizeSourceInput(entry?.source) || defaultSource;
-    const st = await fs.stat(filePath).catch(() => null);
-    if (!st || !st.isFile()) continue;
+    const key = openclawCursorKey(filePath);
+    const previousKey = cursorKeys.get(key);
+    const prev = previousKey ? stagedFiles[previousKey] : null;
+    const prevUsageEvents =
+      prev?.usageEvents && typeof prev.usageEvents === "object" ? prev.usageEvents : {};
+    const hasUsageEventCursor =
+      prev &&
+      Object.prototype.hasOwnProperty.call(prev, "usageEvents") &&
+      prev.usageEvents &&
+      typeof prev.usageEvents === "object";
+    const legacyCursor = prev && !hasUsageEventCursor;
+    const previousOffset = Number(prev?.offset || 0);
+    let accepted = null;
+    let openedRegularFile = false;
+    for (let attempt = 0; attempt < 3; attempt += 1) {
+      const fileHandle = await fs.open(filePath, "r").catch(() => null);
+      if (!fileHandle) break;
+      try {
+        const openedStat = await fileHandle.stat();
+        if (!openedStat.isFile()) break;
+        openedRegularFile = true;
+        const fileEndOffset = openedStat.size;
+        let prefixFingerprint = null;
+        let prefixFingerprintState = null;
+        const offsetBoundaryMatches =
+          hasUsageEventCursor &&
+          previousOffset <= fileEndOffset &&
+          await openclawOffsetEndsAtLineBoundary(fileHandle, previousOffset);
+        const parsedLegacyUpdatedAt = Date.parse(String(prev?.updatedAt || ""));
+        const legacyAggregateAfterMs =
+          legacyCursor
+            ? Number.isFinite(parsedLegacyUpdatedAt)
+              ? parsedLegacyUpdatedAt
+              : Number.POSITIVE_INFINITY
+            : null;
+        if (
+          hasUsageEventCursor &&
+          offsetBoundaryMatches &&
+          prev?.usageFingerprint
+        ) {
+          const prefix = await parseOpenclawSessionFile({
+            filePath,
+            fileHandle,
+            startOffset: 0,
+            endOffsetLimit: previousOffset,
+            previousUsageEvents: {},
+            appendOnly: false,
+            collectOnly: true,
+          });
+          prefixFingerprint = prefix.usageFingerprint;
+          prefixFingerprintState = prefix.usageFingerprintState;
+        }
+        const appendOnly =
+          hasUsageEventCursor &&
+          previousOffset <= fileEndOffset &&
+          offsetBoundaryMatches &&
+          sameOpenclawUsageFingerprint(
+            prefixFingerprint,
+            prev.usageFingerprint,
+          );
+        const startOffset = appendOnly ? previousOffset : 0;
+        const attemptHourly = { version: 3, buckets: {}, groupQueued: {} };
+        const attemptTouched = new Set();
+        const result = await parseOpenclawSessionFile({
+          filePath,
+          fileHandle,
+          startOffset,
+          endOffsetLimit: fileEndOffset,
+          previousUsageEvents: prevUsageEvents,
+          appendOnly,
+          aggregateAfterMs: legacyAggregateAfterMs,
+          usageFingerprintState: appendOnly ? prefixFingerprintState : null,
+          hourlyState: attemptHourly,
+          touchedBuckets: attemptTouched,
+          source: fileSource,
+          projectState: null,
+          projectTouchedBuckets: null,
+        });
+        const closedStat = await fileHandle.stat();
+        const pathStat = await fs.stat(filePath).catch(() => null);
+        if (
+          !sameOpenclawFileGeneration(openedStat, closedStat) ||
+          !sameOpenclawFileGeneration(closedStat, pathStat)
+        ) {
+          continue;
+        }
+        accepted = {
+          inode: closedStat.ino || 0,
+          result,
+          hourly: attemptHourly,
+          touched: attemptTouched,
+          usageEvents: result.usageEvents,
+          usageFingerprint: result.usageFingerprint,
+        };
+        break;
+      } finally {
+        await fileHandle.close().catch(() => {});
+      }
+    }
+    if (!accepted) {
+      if (!openedRegularFile) continue;
+      throw new Error(`OpenClaw session changed repeatedly while parsing: ${filePath}`);
+    }
 
-    const key = filePath;
-    const prev = cursors.files[key] || null;
-    const inode = st.ino || 0;
-    const startOffset = prev && prev.inode === inode ? prev.offset || 0 : 0;
-
-    const result = await parseOpenclawSessionFile({
-      filePath,
-      startOffset,
+    mergeOpenclawAttemptBuckets(
       hourlyState,
       touchedBuckets,
-      source: fileSource,
-      projectState,
-      projectTouchedBuckets,
-    });
-
-    cursors.files[key] = {
-      inode,
-      offset: result.endOffset,
+      accepted.hourly,
+      accepted.touched,
+    );
+    if (previousKey && previousKey !== key) delete stagedFiles[previousKey];
+    stagedFiles[key] = {
+      provider: "openclaw",
+      inode: accepted.inode,
+      offset: accepted.result.endOffset,
+      usageFingerprint: accepted.usageFingerprint,
       updatedAt: new Date().toISOString(),
+      usageEvents: accepted.usageEvents,
     };
+    cursorKeys.set(key, key);
 
     filesProcessed += 1;
-    eventsAggregated += result.eventsAggregated;
+    eventsAggregated += accepted.result.eventsAggregated;
 
     if (cb) {
       cb({
@@ -1022,6 +1286,7 @@ async function parseOpenclawIncremental({
   const projectBucketsQueued = projectEnabled
     ? await enqueueTouchedProjectBuckets({ projectQueuePath, projectState, projectTouchedBuckets })
     : 0;
+  cursors.files = stagedFiles;
   hourlyState.updatedAt = new Date().toISOString();
   cursors.hourly = hourlyState;
   if (projectState) {
@@ -1032,23 +1297,131 @@ async function parseOpenclawIncremental({
   return { filesProcessed, eventsAggregated, bucketsQueued, projectBucketsQueued };
 }
 
+function openclawCursorKey(filePath) {
+  if (typeof filePath !== "string") return "";
+  const normalized = filePath.replace(/\\/g, "/");
+  const isWindowsPath =
+    /^[a-zA-Z]:\//.test(normalized) || normalized.startsWith("//");
+  return isWindowsPath ? normalized.toLowerCase() : filePath;
+}
+
+function sameOpenclawFileGeneration(left, right) {
+  if (!left || !right || !left.isFile?.() || !right.isFile?.()) return false;
+  const leftInode = Number(left.ino || 0);
+  const rightInode = Number(right.ino || 0);
+  if (leftInode > 0 && rightInode > 0) {
+    if (leftInode !== rightInode || Number(left.dev || 0) !== Number(right.dev || 0)) {
+      return false;
+    }
+  }
+  return (
+    Number(left.size || 0) === Number(right.size || 0) &&
+    Number(left.mtimeMs || 0) === Number(right.mtimeMs || 0) &&
+    Number(left.ctimeMs || 0) === Number(right.ctimeMs || 0)
+  );
+}
+
+async function openclawOffsetEndsAtLineBoundary(fileHandle, offset) {
+  const byteOffset = Math.max(0, Number(offset) || 0);
+  if (byteOffset === 0) return true;
+  const buffer = Buffer.allocUnsafe(1);
+  const { bytesRead } = await fileHandle.read(buffer, 0, 1, byteOffset - 1);
+  return bytesRead === 1 && (buffer[0] === 0x0a || buffer[0] === 0x0d);
+}
+
+function sameOpenclawUsageFingerprint(left, right) {
+  return (
+    left?.version === 1 &&
+    right?.version === 1 &&
+    left.eventCount === right.eventCount &&
+    left.digest === right.digest
+  );
+}
+
+function mergeOpenclawAttemptBuckets(
+  hourlyState,
+  touchedBuckets,
+  attemptHourly,
+  attemptTouched,
+) {
+  for (const key of attemptTouched) {
+    const parsed = parseBucketKey(key);
+    const attemptBucket = attemptHourly.buckets[key];
+    if (!parsed || !attemptBucket) continue;
+    const bucket = getHourlyBucket(
+      hourlyState,
+      parsed.source,
+      parsed.model,
+      parsed.hourStart,
+    );
+    addTotals(bucket.totals, attemptBucket.totals);
+    touchedBuckets.add(key);
+  }
+}
+
 async function parseOpenclawSessionFile({
   filePath,
+  fileHandle,
   startOffset,
+  endOffsetLimit,
+  previousUsageEvents,
+  appendOnly,
+  aggregateAfterMs,
+  usageFingerprintState,
+  collectOnly = false,
   hourlyState,
   touchedBuckets,
   source,
   projectState,
   projectTouchedBuckets,
 }) {
-  const st = await fs.stat(filePath);
-  const endOffset = st.size;
-  if (startOffset >= endOffset) return { endOffset, eventsAggregated: 0 };
+  const st = fileHandle ? await fileHandle.stat() : await fs.stat(filePath);
+  const endOffset =
+    Number.isFinite(endOffsetLimit) && endOffsetLimit >= 0
+      ? Math.min(st.size, endOffsetLimit)
+      : st.size;
+  const priorCounts =
+    previousUsageEvents && typeof previousUsageEvents === "object"
+      ? previousUsageEvents
+      : {};
+  let fingerprintEventCount =
+    Number.isInteger(usageFingerprintState?.eventCount) &&
+    usageFingerprintState.eventCount >= 0
+      ? usageFingerprintState.eventCount
+      : 0;
+  const fingerprintHash =
+    typeof usageFingerprintState?.hash?.copy === "function"
+      ? usageFingerprintState.hash.copy()
+      : crypto.createHash("sha256");
+  if (startOffset >= endOffset) {
+    return {
+      endOffset,
+      eventsAggregated: 0,
+      usageEvents: { ...priorCounts },
+      usageFingerprint: {
+        version: 1,
+        eventCount: fingerprintEventCount,
+        digest: fingerprintHash.copy().digest("hex"),
+      },
+      usageFingerprintState: {
+        eventCount: fingerprintEventCount,
+        hash: fingerprintHash,
+      },
+    };
+  }
 
-  const stream = fssync.createReadStream(filePath, { encoding: "utf8", start: startOffset });
+  const stream = fssync.createReadStream(filePath, {
+    fd: fileHandle?.fd,
+    autoClose: !fileHandle,
+    encoding: "utf8",
+    start: startOffset,
+    end: endOffset - 1,
+  });
   const rl = readline.createInterface({ input: stream, crlfDelay: Infinity });
 
   let eventsAggregated = 0;
+  const scanCounts = appendOnly ? { ...priorCounts } : {};
+  const usageEvents = { ...priorCounts };
   for await (const line of rl) {
     if (!line) continue;
     // Fast-path filter: OpenClaw assistant messages include message.usage.totalTokens.
@@ -1065,13 +1438,26 @@ async function parseOpenclawSessionFile({
     const msg = obj?.message;
     if (!msg || typeof msg !== "object") continue;
 
-    const usage = msg.usage;
-    if (!usage || typeof usage !== "object") continue;
+    const usage = normalizeOpenclawUsage(msg.usage);
+    if (!usage) continue;
 
     const tokenTimestamp = typeof obj?.timestamp === "string" ? obj.timestamp : null;
     if (!tokenTimestamp) continue;
 
     const model = normalizeModelInput(msg.model) || DEFAULT_MODEL;
+    const eventIdentity = openclawUsageEventIdentity(obj, msg, usage, model);
+    fingerprintHash.update(
+      `${JSON.stringify(
+        openclawUsageFingerprintMetadata(
+          obj,
+          msg,
+          usage,
+          model,
+          eventIdentity.key,
+        ),
+      )}\n`,
+    );
+    fingerprintEventCount += 1;
 
     // OpenClaw wraps Codex, so it follows the same OpenAI convention where
     // `input` INCLUDES cached reads. Normalize by subtracting cached from
@@ -1098,18 +1484,138 @@ async function parseOpenclawSessionFile({
     const bucketStart = toUtcHalfHourStart(tokenTimestamp);
     if (!bucketStart) continue;
 
-    const bucket = getHourlyBucket(hourlyState, source, model, bucketStart);
-    addTotals(bucket.totals, delta);
-    touchedBuckets.add(bucketKey(source, model, bucketStart));
+    const priorCount = Number(priorCounts[eventIdentity.key] || 0);
+    const nextCount = Number(scanCounts[eventIdentity.key] || 0) + 1;
+    scanCounts[eventIdentity.key] = nextCount;
+    usageEvents[eventIdentity.key] = eventIdentity.unique
+      ? 1
+      : Math.max(Number(usageEvents[eventIdentity.key] || 0), nextCount);
+    if (
+      eventIdentity.unique
+        ? priorCount > 0 || nextCount > 1
+        : nextCount <= priorCount
+    ) {
+      continue;
+    }
+
+    if (
+      aggregateAfterMs != null &&
+      Date.parse(tokenTimestamp) <= aggregateAfterMs
+    ) {
+      continue;
+    }
+
+    if (!collectOnly) {
+      const bucket = getHourlyBucket(hourlyState, source, model, bucketStart);
+      addTotals(bucket.totals, delta);
+      touchedBuckets.add(bucketKey(source, model, bucketStart));
+    }
 
     // Project-level OpenClaw attribution is not supported yet (no stable cwd info).
     // If OpenClaw later records cwd per event, we can mirror rollout's project logic.
-    eventsAggregated += 1;
+    if (!collectOnly) eventsAggregated += 1;
   }
 
   rl.close();
-  stream.close?.();
-  return { endOffset, eventsAggregated };
+  if (!fileHandle) stream.close?.();
+  return {
+    endOffset,
+    eventsAggregated,
+    usageEvents,
+    usageFingerprint: {
+      version: 1,
+      eventCount: fingerprintEventCount,
+      digest: fingerprintHash.copy().digest("hex"),
+    },
+    usageFingerprintState: {
+      eventCount: fingerprintEventCount,
+      hash: fingerprintHash,
+    },
+  };
+}
+
+function normalizeOpenclawUsage(usage) {
+  if (!usage || typeof usage !== "object") return null;
+  const normalized = {};
+  for (const field of [
+    "input",
+    "cacheRead",
+    "cacheWrite",
+    "output",
+    "totalTokens",
+  ]) {
+    const rawValue = usage[field];
+    if (rawValue === undefined) {
+      normalized[field] = 0;
+      continue;
+    }
+    if (
+      typeof rawValue !== "number" ||
+      !Number.isSafeInteger(rawValue) ||
+      rawValue < 0
+    ) {
+      return null;
+    }
+    normalized[field] = rawValue;
+  }
+  return normalized;
+}
+
+function openclawUsageFingerprintMetadata(
+  obj,
+  msg,
+  usage,
+  model,
+  identityKey,
+) {
+  return {
+    identityKey,
+    timestamp: typeof obj?.timestamp === "string" ? obj.timestamp : null,
+    messageTimestamp:
+      typeof msg?.timestamp === "number" || typeof msg?.timestamp === "string"
+        ? msg.timestamp
+        : null,
+    responseId: typeof msg?.responseId === "string" ? msg.responseId : null,
+    model,
+    provider: typeof msg?.provider === "string" ? msg.provider : null,
+    api: typeof msg?.api === "string" ? msg.api : null,
+    input: Number(usage?.input || 0),
+    cacheRead: Number(usage?.cacheRead || 0),
+    cacheWrite: Number(usage?.cacheWrite || 0),
+    output: Number(usage?.output || 0),
+    totalTokens: Number(usage?.totalTokens || 0),
+  };
+}
+
+function openclawUsageEventIdentity(obj, msg, usage, model) {
+  const stableId =
+    typeof obj?.id === "string" && obj.id.trim() ? obj.id.trim() : null;
+  if (stableId) {
+    return {
+      key: `id:${crypto.createHash("sha256").update(stableId).digest("hex")}`,
+      unique: true,
+    };
+  }
+
+  const metadata = {
+    timestamp: typeof obj?.timestamp === "string" ? obj.timestamp : null,
+    messageTimestamp: typeof msg?.timestamp === "number" || typeof msg?.timestamp === "string"
+      ? msg.timestamp
+      : null,
+    responseId: typeof msg?.responseId === "string" ? msg.responseId : null,
+    model,
+    provider: typeof msg?.provider === "string" ? msg.provider : null,
+    api: typeof msg?.api === "string" ? msg.api : null,
+    input: Number(usage?.input || 0),
+    cacheRead: Number(usage?.cacheRead || 0),
+    cacheWrite: Number(usage?.cacheWrite || 0),
+    output: Number(usage?.output || 0),
+    totalTokens: Number(usage?.totalTokens || 0),
+  };
+  return {
+    key: `meta:${crypto.createHash("sha256").update(JSON.stringify(metadata)).digest("hex")}`,
+    unique: false,
+  };
 }
 
 /**
@@ -1164,6 +1670,16 @@ async function parseRolloutFile({
   let currentCwd = null;
   let currentDate = null;
   let isForkedRollout = false;
+  // The replay prefix only ever exists at the head of a freshly-forked file. A
+  // resumed scan (startOffset > 0) can never see it — and never re-reads the
+  // session_meta line, so isForkedRollout stays false there anyway — but gate
+  // on the offset explicitly so correctness does not hinge on that distant
+  // invariant. Known accepted limitation: if a sync's read races the fork's
+  // single-flush write and persists a cursor INSIDE the burst, the resumed
+  // scan counts the remaining burst tail (bounded over-count, ms-wide window;
+  // self-heals on any inode-changing rescan and never drops genuine usage).
+  let replayPrefixActive = startOffset === 0;
+  let prevForkedTokenMs = null;
   const rolloutDate = rolloutDateFromPath(filePath);
   let currentProjectRef = projectRef || null;
   let currentProjectKey = projectKey || null;
@@ -1241,8 +1757,50 @@ async function parseRolloutFile({
       totals = totalUsage;
     }
 
-    // date matching is conservative; same-day fork replays are still counted.
-    if (isForkedReplayToken({ isForkedRollout, rolloutDate, currentDate })) continue;
+    // Forked Codex rollouts replay the parent session's entire token history
+    // into the child file the moment the fork is created. The date guard below
+    // (current_date < rolloutDate) catches cross-day forks, but same-day forks
+    // share the parent's current_date and slip through it. The replay is written
+    // in a single flush, so its rows carry near-identical timestamps (sub-ms to a
+    // few ms apart across observed 0.129–0.137 samples), while the first genuine
+    // live turn lands seconds later (≥11s in every sampled fork). We therefore
+    // skip the *leading* run of densely-spaced token_count rows and latch off
+    // permanently at the first multi-second gap: a lone fast turn (always
+    // preceded by a large gap) is never dropped, and an arbitrarily large replay
+    // is fully skipped regardless of length. The threshold sits far above the
+    // flush spacing and well below genuine turn cadence (≥~4.6s observed). The
+    // first replayed row cannot be identified without lookahead, so it is still
+    // counted (a bounded, <1% residual over-count); dropping real usage is the
+    // worse failure, so we bias against it. `totals` is already advanced above,
+    // keeping the cumulative-delta baseline correct for the live turns we keep.
+    // Scoped to forked codex rollouts. (issue #169 follow-up.)
+    let forkedReplaySkip = false;
+    if (isForkedRollout && source === DEFAULT_SOURCE && replayPrefixActive) {
+      const tokenMs = Date.parse(tokenTimestamp);
+      // Fail open on anything the burst heuristic was not measured against:
+      // an unparseable timestamp or a backwards clock step permanently ends
+      // the prefix, so no later row can be skipped off a stale baseline.
+      // Replay flushes are monotonic in every sampled rollout (2,116 gaps,
+      // min 0ms), so this never fires on genuine replays.
+      if (!Number.isFinite(tokenMs) || (prevForkedTokenMs !== null && tokenMs < prevForkedTokenMs)) {
+        replayPrefixActive = false;
+      } else {
+        if (prevForkedTokenMs !== null && tokenMs - prevForkedTokenMs >= CODEX_FORK_REPLAY_GAP_MS) {
+          replayPrefixActive = false;
+        }
+        forkedReplaySkip =
+          replayPrefixActive &&
+          prevForkedTokenMs !== null &&
+          tokenMs - prevForkedTokenMs < CODEX_FORK_REPLAY_GAP_MS;
+        prevForkedTokenMs = tokenMs;
+      }
+    }
+
+    // date matching is conservative; same-day fork replays are caught by the
+    // burst detector above rather than this cross-day date guard.
+    if (forkedReplaySkip || isForkedReplayToken({ isForkedRollout, rolloutDate, currentDate })) {
+      continue;
+    }
 
     const bucketStart = toUtcHalfHourStart(tokenTimestamp);
     if (!bucketStart) continue;
@@ -1263,10 +1821,13 @@ async function parseRolloutFile({
     // rewrite) manages Codex. Other rollout-format sources (e.g. every-code) have
     // their own model re-alignment that legitimately re-reads prior events, which
     // this dedup would otherwise suppress.
-    if (seenCodexEvents && source === "codex") {
+    const codexEvents = typeof seenCodexEvents === "function"
+      ? seenCodexEvents()
+      : seenCodexEvents;
+    if (codexEvents && source === "codex") {
       const dedupKey = `${sessionId || filePath}:${tokenTimestamp}`;
-      if (seenCodexEvents.has(dedupKey)) continue;
-      seenCodexEvents.add(dedupKey);
+      if (codexEvents.has(dedupKey)) continue;
+      codexEvents.add(dedupKey);
     }
 
     const bucket = getHourlyBucket(hourlyState, source, model, bucketStart);
@@ -2343,6 +2904,15 @@ function normalizeIsoDate(value) {
   const match = raw.match(/^(\d{4}-\d{2}-\d{2})/);
   return match ? match[1] : null;
 }
+
+// Max inter-row gap (ms) still treated as part of a forked rollout's replay
+// burst. Empirically the replay flush spaces rows sub-ms to a few ms apart while
+// genuine live turns arrive ≥~4.6s apart and the replay→live break is ≥11s, so
+// any value in the ~0.25–2s band separates them with a wide margin; 500ms biases
+// toward the low end because merging a real fast turn (under-count) is worse than
+// leaving a slow replay counted (bounded over-count). See the skip site in
+// parseRolloutFile. (issue #169 follow-up.)
+const CODEX_FORK_REPLAY_GAP_MS = 500;
 
 function isForkedReplayToken({ isForkedRollout, rolloutDate, currentDate }) {
   return Boolean(isForkedRollout && rolloutDate && currentDate && currentDate < rolloutDate);
@@ -7429,6 +7999,290 @@ async function parseZedIncremental({
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
+// AnythingLLM Desktop (Mintplex Labs)
+//
+// Data: SQLite at
+//   macOS:   ~/Library/Application Support/anythingllm-desktop/storage/anythingllm.db
+//   Linux:   $XDG_CONFIG_HOME/anythingllm-desktop/storage/anythingllm.db
+//   Windows: %APPDATA%\anythingllm-desktop\storage\anythingllm.db
+//   Override: $TOKENTRACKER_ANYTHINGLLM_DB
+//
+// AnythingLLM >= 1.7.1 stores per-message prompt/completion/total counts in
+// workspace_chats.response.metrics. The SQL projection below extracts only
+// those numeric metrics and the model identifier — prompts, response
+// text, sources, and attachments never leave SQLite.
+// ─────────────────────────────────────────────────────────────────────────────
+
+const ANYTHINGLLM_PENDING_MAX_AGE_MS = 24 * 60 * 60 * 1000;
+
+function resolveAnythingllmDbPath(env = process.env, platform = process.platform) {
+  const override = typeof env.TOKENTRACKER_ANYTHINGLLM_DB === "string"
+    ? env.TOKENTRACKER_ANYTHINGLLM_DB.trim()
+    : "";
+  if (override) return override;
+
+  const os = require("node:os");
+  if (platform === "win32") {
+    const home = env.USERPROFILE || os.homedir();
+    const appData = env.APPDATA || path.join(home, "AppData", "Roaming");
+    return path.join(appData, "anythingllm-desktop", "storage", "anythingllm.db");
+  }
+
+  const home = env.HOME || os.homedir();
+  if (platform === "darwin") {
+    return path.join(
+      home,
+      "Library",
+      "Application Support",
+      "anythingllm-desktop",
+      "storage",
+      "anythingllm.db",
+    );
+  }
+
+  const configHome = env.XDG_CONFIG_HOME || path.join(home, ".config");
+  return path.join(configHome, "anythingllm-desktop", "storage", "anythingllm.db");
+}
+
+function parseAnythingllmTimestamp(value) {
+  const epochIso = (epochValue) => {
+    if (!Number.isFinite(epochValue)) return null;
+    // Prisma stores SQLite DateTime values as epoch milliseconds. Accept
+    // seconds as well for compatibility with databases created by other
+    // SQLite clients.
+    const epochMs = Math.abs(epochValue) < 100_000_000_000
+      ? epochValue * 1000
+      : epochValue;
+    const parsed = new Date(epochMs);
+    return Number.isNaN(parsed.getTime()) ? null : parsed.toISOString();
+  };
+  if (typeof value === "number") return epochIso(value);
+  if (typeof value !== "string" || !value.trim()) return null;
+  const trimmed = value.trim();
+  if (/^-?\d+(?:\.\d+)?$/.test(trimmed)) return epochIso(Number(trimmed));
+  const naive = /^(\d{4})-(\d{2})-(\d{2})[T ](\d{2}):(\d{2}):(\d{2})(?:\.(\d{1,3}))?$/.exec(trimmed);
+  if (naive) {
+    const millis = String(naive[7] || "0").padEnd(3, "0");
+    return new Date(Date.UTC(
+      +naive[1],
+      +naive[2] - 1,
+      +naive[3],
+      +naive[4],
+      +naive[5],
+      +naive[6],
+      +millis,
+    )).toISOString();
+  }
+  const parsed = new Date(trimmed);
+  return Number.isNaN(parsed.getTime()) ? null : parsed.toISOString();
+}
+
+function readAnythingllmUsageRowsWhere(dbPath, whereClause, sqliteOptions = {}) {
+  if (!dbPath || !fssync.existsSync(dbPath)) return [];
+  const metric = (jsonPath, alias) =>
+    `CASE WHEN json_valid(response) THEN json_extract(response, '${jsonPath}') ELSE NULL END AS ${alias}`;
+  const sql = `
+    SELECT
+      id,
+      include,
+      createdAt,
+      lastUpdatedAt,
+      ${metric("$.metrics.prompt_tokens", "prompt_tokens")},
+      ${metric("$.metrics.completion_tokens", "completion_tokens")},
+      ${metric("$.metrics.total_tokens", "total_tokens")},
+      ${metric("$.metrics.model", "model")}
+    FROM workspace_chats
+    WHERE ${whereClause}
+    ORDER BY id ASC
+  `.trim();
+
+  let snapshot = null;
+  let effectiveDbPath = dbPath;
+  if (isUncPath(dbPath)) {
+    try {
+      snapshot = snapshotSqliteDb(dbPath);
+      effectiveDbPath = snapshot.path;
+    } catch (_e) { }
+  }
+
+  try {
+    return readSqliteJsonRows(effectiveDbPath, sql, {
+      label: "AnythingLLM",
+      maxBuffer: 32 * 1024 * 1024,
+      timeout: 30_000,
+      readOnly: true,
+      ...sqliteOptions,
+    });
+  } finally {
+    if (snapshot) snapshot.cleanup();
+  }
+}
+
+function readAnythingllmUsageRows(dbPath, sinceId = 0, sqliteOptions = {}) {
+  const safeSinceId = Math.max(0, Math.trunc(Number(sinceId) || 0));
+  return readAnythingllmUsageRowsWhere(dbPath, `id > ${safeSinceId}`, sqliteOptions);
+}
+
+function readAnythingllmUsageRowsByIds(dbPath, ids, sqliteOptions = {}) {
+  const normalizedIds = [
+    ...new Set(
+      (Array.isArray(ids) ? ids : [])
+        .map(toNonNegativeInt)
+        .filter((id) => id > 0),
+    ),
+  ];
+  const rows = [];
+  for (let start = 0; start < normalizedIds.length; start += 500) {
+    const chunk = normalizedIds.slice(start, start + 500);
+    rows.push(
+      ...readAnythingllmUsageRowsWhere(
+        dbPath,
+        `id IN (${chunk.join(",")})`,
+        sqliteOptions,
+      ),
+    );
+  }
+  return rows.sort((a, b) => toNonNegativeInt(a?.id) - toNonNegativeInt(b?.id));
+}
+
+async function parseAnythingllmIncremental({
+  dbPath,
+  cursors,
+  queuePath,
+  onProgress,
+  env,
+  sqliteOptions,
+  nowMs = Date.now(),
+} = {}) {
+  await ensureDir(path.dirname(queuePath));
+  const resolvedDb = dbPath || resolveAnythingllmDbPath(env || process.env);
+  const priorState = cursors.anythingllm && typeof cursors.anythingllm === "object"
+    ? cursors.anythingllm
+    : {};
+  const lastChatId = Math.max(0, Math.trunc(Number(priorState.lastChatId) || 0));
+  const pendingChatIds = new Set(
+    (Array.isArray(priorState.pendingChatIds) ? priorState.pendingChatIds : [])
+      .map(toNonNegativeInt)
+      .filter((id) => id > 0),
+  );
+  const pendingCutoffMs = (Number.isFinite(nowMs) ? nowMs : Date.now())
+    - ANYTHINGLLM_PENDING_MAX_AGE_MS;
+
+  if (!resolvedDb || !fssync.existsSync(resolvedDb)) {
+    cursors.anythingllm = {
+      ...priorState,
+      lastChatId,
+      pendingChatIds: [...pendingChatIds].sort((a, b) => a - b),
+      updatedAt: new Date().toISOString(),
+    };
+    return { recordsProcessed: 0, eventsAggregated: 0, bucketsQueued: 0 };
+  }
+
+  const incrementalRows = readAnythingllmUsageRows(resolvedDb, lastChatId, sqliteOptions);
+  const pendingRetryRows = readAnythingllmUsageRowsByIds(
+    resolvedDb,
+    [...pendingChatIds],
+    sqliteOptions,
+  );
+  const pendingRetryIds = new Set(
+    pendingRetryRows.map((row) => toNonNegativeInt(row?.id)),
+  );
+  for (const pendingId of pendingChatIds) {
+    if (!pendingRetryIds.has(pendingId)) pendingChatIds.delete(pendingId);
+  }
+  const rowsById = new Map();
+  for (const row of [...pendingRetryRows, ...incrementalRows]) {
+    rowsById.set(toNonNegativeInt(row?.id), row);
+  }
+  const rows = Array.from(rowsById.values()).sort(
+    (a, b) => toNonNegativeInt(a?.id) - toNonNegativeInt(b?.id),
+  );
+  const hourlyState = normalizeHourlyState(cursors?.hourly);
+  const touchedBuckets = new Set();
+  const cb = typeof onProgress === "function" ? onProgress : null;
+  let maxSeenId = lastChatId;
+  let recordsProcessed = 0;
+  let eventsAggregated = 0;
+  const reportProgress = (index) => {
+    if (!cb) return;
+    cb({
+      index,
+      total: rows.length,
+      recordsProcessed,
+      eventsAggregated,
+      bucketsQueued: touchedBuckets.size,
+    });
+  };
+
+  for (let i = 0; i < rows.length; i++) {
+    const row = rows[i];
+    recordsProcessed += 1;
+    const rowId = Math.max(0, Math.trunc(Number(row?.id) || 0));
+    if (rowId > maxSeenId) maxSeenId = rowId;
+
+    const inputTokens = toNonNegativeInt(row?.prompt_tokens);
+    const outputTokens = toNonNegativeInt(row?.completion_tokens);
+    const reportedTotal = toNonNegativeInt(row?.total_tokens);
+    if (inputTokens === 0 && outputTokens === 0) {
+      const pendingTimestamp = parseAnythingllmTimestamp(row?.lastUpdatedAt)
+        || parseAnythingllmTimestamp(row?.createdAt);
+      const pendingTimestampMs = pendingTimestamp ? Date.parse(pendingTimestamp) : NaN;
+      const shouldRetry =
+        toNonNegativeInt(row?.include) === 0
+        && Number.isFinite(pendingTimestampMs)
+        && pendingTimestampMs >= pendingCutoffMs;
+      if (rowId > 0 && shouldRetry) pendingChatIds.add(rowId);
+      else if (rowId > 0) pendingChatIds.delete(rowId);
+      reportProgress(i + 1);
+      continue;
+    }
+
+    const timestamp = parseAnythingllmTimestamp(row?.createdAt)
+      || parseAnythingllmTimestamp(row?.lastUpdatedAt);
+    const bucketStart = timestamp ? toUtcHalfHourStart(timestamp) : null;
+    if (!bucketStart) {
+      if (rowId > 0) pendingChatIds.delete(rowId);
+      reportProgress(i + 1);
+      continue;
+    }
+    if (rowId > 0) pendingChatIds.delete(rowId);
+
+    const model = normalizeModelInput(row?.model) || "anythingllm-unknown";
+    const accounted = inputTokens + outputTokens;
+    const reasoningTokens = Math.max(0, reportedTotal - accounted);
+    const delta = {
+      input_tokens: inputTokens,
+      cached_input_tokens: 0,
+      cache_creation_input_tokens: 0,
+      output_tokens: outputTokens,
+      reasoning_output_tokens: reasoningTokens,
+      total_tokens: accounted + reasoningTokens,
+      conversation_count: 1,
+    };
+
+    const bucket = getHourlyBucket(hourlyState, "anythingllm", model, bucketStart);
+    addTotals(bucket.totals, delta);
+    touchedBuckets.add(bucketKey("anythingllm", model, bucketStart));
+    eventsAggregated += 1;
+
+    reportProgress(i + 1);
+  }
+
+  const bucketsQueued = await enqueueTouchedBuckets({ queuePath, hourlyState, touchedBuckets });
+  const updatedAt = new Date().toISOString();
+  hourlyState.updatedAt = updatedAt;
+  cursors.hourly = hourlyState;
+  cursors.anythingllm = {
+    ...priorState,
+    lastChatId: maxSeenId,
+    pendingChatIds: [...pendingChatIds].sort((a, b) => a - b),
+    updatedAt,
+  };
+
+  return { recordsProcessed, eventsAggregated, bucketsQueued };
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
 // Goose (Block AI agent — github.com/block/goose)
 //
 // Data: SQLite at
@@ -12151,6 +13005,7 @@ module.exports = {
   parseGeminiIncremental,
   parseOpencodeIncremental,
   parseOpencodeDbIncremental,
+  openclawCursorKey,
   parseOpenclawIncremental,
   parseCursorApiIncremental,
   parseKiroIncremental,
@@ -12202,6 +13057,10 @@ module.exports = {
   sumZedRequestUsage,
   readZedUsage,
   parseZedIncremental,
+  resolveAnythingllmDbPath,
+  parseAnythingllmTimestamp,
+  readAnythingllmUsageRows,
+  parseAnythingllmIncremental,
   resolveGooseDbPath,
   parseGooseModelName,
   parseGooseCreatedAt,

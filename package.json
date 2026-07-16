@@ -1,7 +1,7 @@
 {
   "name": "tokentracker-cli",
-  "version": "0.78.0",
-  "description": "Token usage tracker for AI agent CLIs (Claude Code, Codex, Cursor, Gemini, Antigravity, Kiro, OpenCode, OpenClaw, Every Code, Hermes, GitHub Copilot, Kimi Code, CodeBuddy, WorkBuddy, Grok Build, oh-my-pi, pi, Craft Agents, Kilo CLI, Kilo Code, Roo Code, Zed Agent, Goose, Mimo, ZCode)",
+  "version": "0.80.3",
+  "description": "Local-first AI coding token usage and cost tracker for 27 tools, with a dashboard, desktop pet, widgets, achievements, and native macOS/Windows apps.",
   "main": "src/cli.js",
   "bin": {
     "tokentracker-cli": "bin/tracker.js",
@@ -70,7 +70,13 @@
     "kiro",
     "opencode",
     "usage",
-    "cost"
+    "cost",
+    "ai-coding-tools",
+    "desktop-pet",
+    "desktop-widget",
+    "macos",
+    "windows",
+    "observability"
   ],
   "license": "MIT",
   "engines": {

@@ -5,7 +5,22 @@ const fs = require("node:fs/promises");
 const fssync = require("node:fs");
 const { test } = require("node:test");
 
+// `cp` must stay the REAL child_process module: the WSL-discovery tests mock
+// its methods, and the mock only works on the module instance src/ requires.
 const cp = require("node:child_process");
+// Fixture sqlite writes go through the in-process node:sqlite helper instead
+// of spawning the sqlite3 CLI per statement — the spawns dominated this
+// suite's wall time. Call sites keep the execFileSync shape.
+const { runSql: runSqliteWrite } = require("./helpers/sqlite-write");
+const sqliteCli = {
+  execFileSync(bin, args) {
+    if (bin === "sqlite3") {
+      runSqliteWrite(args[0], args[1]);
+      return "";
+    }
+    throw new Error(`unexpected sqliteCli.execFileSync("${bin}") in rollout-parser test`);
+  },
+};
 const {
   parseRolloutIncremental,
   parseClaudeIncremental,
@@ -1575,6 +1590,217 @@ test("parseRolloutIncremental skips historical replay tokens in forked Codex rol
     assert.equal(queued[0].output_tokens, liveUsage.output_tokens);
     assert.equal(queued[0].total_tokens, liveUsage.total_tokens);
     assert.deepEqual(cursors.files[rolloutPath].lastTotal, liveTotals);
+  } finally {
+    await fs.rm(tmp, { recursive: true, force: true });
+  }
+});
+
+test("parseRolloutIncremental skips same-day forked replay burst (issue #169 follow-up)", async () => {
+  const tmp = await fs.mkdtemp(path.join(os.tmpdir(), "tokentracker-rollout-"));
+  try {
+    const rolloutPath = path.join(tmp, "rollout-2026-06-09T20-46-23-fork.jsonl");
+    const queuePath = path.join(tmp, "queue.jsonl");
+    const cursors = { version: 1, files: {}, updatedAt: null };
+
+    // Three replay rows written in a single flush (~1ms apart), then one genuine
+    // live turn 30s later. current_date matches the rollout date, so the
+    // cross-day date guard is inert — only the burst detector can catch this.
+    const r0 = { input_tokens: 100, cached_input_tokens: 0, output_tokens: 10, reasoning_output_tokens: 0, total_tokens: 110 };
+    const r1 = { input_tokens: 200, cached_input_tokens: 0, output_tokens: 20, reasoning_output_tokens: 0, total_tokens: 220 };
+    const r2 = { input_tokens: 300, cached_input_tokens: 0, output_tokens: 30, reasoning_output_tokens: 0, total_tokens: 330 };
+    const live = { input_tokens: 7, cached_input_tokens: 0, output_tokens: 3, reasoning_output_tokens: 0, total_tokens: 10 };
+    const cum = (...xs) => xs.reduce((a, x) => ({
+      input_tokens: a.input_tokens + x.input_tokens,
+      cached_input_tokens: 0,
+      output_tokens: a.output_tokens + x.output_tokens,
+      reasoning_output_tokens: 0,
+      total_tokens: a.total_tokens + x.total_tokens,
+    }), { input_tokens: 0, cached_input_tokens: 0, output_tokens: 0, reasoning_output_tokens: 0, total_tokens: 0 });
+
+    const lines = [
+      buildSessionMetaLine({ model: "gpt-5.5", cwd: tmp, forkedFromId: "019e095c-c041-7b40-b7cb-43ddb153086c" }),
+      buildTurnContextLine({ model: "gpt-5.5", cwd: tmp, currentDate: "2026-06-09" }),
+      buildTokenCountLine({ ts: "2026-06-09T20:46:23.100Z", last: r0, total: cum(r0) }),
+      buildTokenCountLine({ ts: "2026-06-09T20:46:23.101Z", last: r1, total: cum(r0, r1) }),
+      buildTokenCountLine({ ts: "2026-06-09T20:46:23.102Z", last: r2, total: cum(r0, r1, r2) }),
+      buildTokenCountLine({ ts: "2026-06-09T20:46:53.102Z", last: live, total: cum(r0, r1, r2, live) }),
+    ];
+    await fs.writeFile(rolloutPath, lines.join("\n") + "\n", "utf8");
+
+    const res = await parseRolloutIncremental({ rolloutFiles: [rolloutPath], cursors, queuePath });
+    assert.equal(res.filesProcessed, 1);
+    // r1 + r2 (the replay burst tail) are skipped; the first-of-run row cannot be
+    // identified without lookahead so it is still counted, plus the live turn.
+    assert.equal(res.eventsAggregated, 2);
+
+    const queued = await readJsonLines(queuePath);
+    const total = queued.reduce((n, q) => n + q.total_tokens, 0);
+    // Without the fix this would be r0+r1+r2+live = 670; the burst tail (550) is dropped.
+    assert.equal(total, r0.total_tokens + live.total_tokens);
+    // Cumulative baseline advanced across the skipped rows so the live delta is intact.
+    assert.deepEqual(cursors.files[rolloutPath].lastTotal, cum(r0, r1, r2, live));
+  } finally {
+    await fs.rm(tmp, { recursive: true, force: true });
+  }
+});
+
+test("parseRolloutIncremental latches off after the replay burst, keeping fast live turns", async () => {
+  const tmp = await fs.mkdtemp(path.join(os.tmpdir(), "tokentracker-rollout-"));
+  try {
+    const rolloutPath = path.join(tmp, "rollout-2026-06-09T20-46-23-fork.jsonl");
+    const queuePath = path.join(tmp, "queue.jsonl");
+    const cursors = { version: 1, files: {}, updatedAt: null };
+
+    const u = (i, o) => ({ input_tokens: i, cached_input_tokens: 0, output_tokens: o, reasoning_output_tokens: 0, total_tokens: i + o });
+    const r0 = u(100, 10);
+    const r1 = u(200, 20);
+    const l0 = u(5, 5);
+    const l1 = u(6, 6); // second live turn only 120ms after l0 — must NOT be dropped
+    const add = (a, b) => ({
+      input_tokens: a.input_tokens + b.input_tokens,
+      cached_input_tokens: 0,
+      output_tokens: a.output_tokens + b.output_tokens,
+      reasoning_output_tokens: 0,
+      total_tokens: a.total_tokens + b.total_tokens,
+    });
+    const t0 = r0, t1 = add(t0, r1), t2 = add(t1, l0), t3 = add(t2, l1);
+
+    const lines = [
+      buildSessionMetaLine({ model: "gpt-5.5", cwd: tmp, forkedFromId: "019e095c-c041-7b40-b7cb-43ddb153086c" }),
+      buildTurnContextLine({ model: "gpt-5.5", cwd: tmp, currentDate: "2026-06-09" }),
+      buildTokenCountLine({ ts: "2026-06-09T20:46:23.100Z", last: r0, total: t0 }),
+      buildTokenCountLine({ ts: "2026-06-09T20:46:23.101Z", last: r1, total: t1 }),
+      buildTokenCountLine({ ts: "2026-06-09T20:46:53.000Z", last: l0, total: t2 }),
+      buildTokenCountLine({ ts: "2026-06-09T20:46:53.120Z", last: l1, total: t3 }),
+    ];
+    await fs.writeFile(rolloutPath, lines.join("\n") + "\n", "utf8");
+
+    const res = await parseRolloutIncremental({ rolloutFiles: [rolloutPath], cursors, queuePath });
+    // r1 skipped (burst tail); r0 (first-of-run), l0, and l1 all counted.
+    assert.equal(res.eventsAggregated, 3);
+    const queued = await readJsonLines(queuePath);
+    const total = queued.reduce((n, q) => n + q.total_tokens, 0);
+    assert.equal(total, r0.total_tokens + l0.total_tokens + l1.total_tokens);
+  } finally {
+    await fs.rm(tmp, { recursive: true, force: true });
+  }
+});
+
+test("parseRolloutIncremental counts fast live turns appended after the first sync of a forked rollout", async () => {
+  const tmp = await fs.mkdtemp(path.join(os.tmpdir(), "tokentracker-rollout-"));
+  try {
+    const rolloutPath = path.join(tmp, "rollout-2026-06-09T20-46-23-fork.jsonl");
+    const queuePath = path.join(tmp, "queue.jsonl");
+    const cursors = { version: 1, files: {}, updatedAt: null };
+
+    const u = (i, o) => ({ input_tokens: i, cached_input_tokens: 0, output_tokens: o, reasoning_output_tokens: 0, total_tokens: i + o });
+    const add = (a, b) => ({
+      input_tokens: a.input_tokens + b.input_tokens,
+      cached_input_tokens: 0,
+      output_tokens: a.output_tokens + b.output_tokens,
+      reasoning_output_tokens: 0,
+      total_tokens: a.total_tokens + b.total_tokens,
+    });
+    const r0 = u(100, 10);
+    const r1 = u(200, 20);
+    const t1 = add(r0, r1);
+
+    // First sync: replay burst only.
+    const firstLines = [
+      buildSessionMetaLine({ model: "gpt-5.5", cwd: tmp, forkedFromId: "019e095c-c041-7b40-b7cb-43ddb153086c" }),
+      buildTurnContextLine({ model: "gpt-5.5", cwd: tmp, currentDate: "2026-06-09" }),
+      buildTokenCountLine({ ts: "2026-06-09T20:46:23.100Z", last: r0, total: r0 }),
+      buildTokenCountLine({ ts: "2026-06-09T20:46:23.101Z", last: r1, total: t1 }),
+    ];
+    await fs.writeFile(rolloutPath, firstLines.join("\n") + "\n", "utf8");
+    const first = await parseRolloutIncremental({ rolloutFiles: [rolloutPath], cursors, queuePath });
+    assert.equal(first.eventsAggregated, 1); // first-of-run counted, burst tail skipped
+
+    // Second sync resumes mid-file: two genuine live turns only 200ms apart.
+    // The burst detector must be inert on a resumed scan — these are live.
+    const l0 = u(5, 5);
+    const l1 = u(6, 6);
+    const t2 = add(t1, l0);
+    const t3 = add(t2, l1);
+    const appended = [
+      buildTokenCountLine({ ts: "2026-06-09T20:47:10.000Z", last: l0, total: t2 }),
+      buildTokenCountLine({ ts: "2026-06-09T20:47:10.200Z", last: l1, total: t3 }),
+    ];
+    await fs.appendFile(rolloutPath, appended.join("\n") + "\n", "utf8");
+    const second = await parseRolloutIncremental({ rolloutFiles: [rolloutPath], cursors, queuePath });
+    assert.equal(second.eventsAggregated, 2, "both fast live turns must be counted on resume");
+  } finally {
+    await fs.rm(tmp, { recursive: true, force: true });
+  }
+});
+
+test("parseRolloutIncremental fails open when a forked rollout's timestamps step backwards", async () => {
+  const tmp = await fs.mkdtemp(path.join(os.tmpdir(), "tokentracker-rollout-"));
+  try {
+    const rolloutPath = path.join(tmp, "rollout-2026-06-09T20-46-23-fork.jsonl");
+    const queuePath = path.join(tmp, "queue.jsonl");
+    const cursors = { version: 1, files: {}, updatedAt: null };
+
+    const u = (i, o) => ({ input_tokens: i, cached_input_tokens: 0, output_tokens: o, reasoning_output_tokens: 0, total_tokens: i + o });
+    const add = (a, b) => ({
+      input_tokens: a.input_tokens + b.input_tokens,
+      cached_input_tokens: 0,
+      output_tokens: a.output_tokens + b.output_tokens,
+      reasoning_output_tokens: 0,
+      total_tokens: a.total_tokens + b.total_tokens,
+    });
+    const r0 = u(100, 10);
+    const l0 = u(5, 5); // clock stepped BACKWARDS before this row (NTP correction)
+    const l1 = u(6, 6); // 100ms after l0 — dense, but the latch must already be off
+    const t1 = add(r0, l0);
+    const t2 = add(t1, l1);
+
+    const lines = [
+      buildSessionMetaLine({ model: "gpt-5.5", cwd: tmp, forkedFromId: "019e095c-c041-7b40-b7cb-43ddb153086c" }),
+      buildTurnContextLine({ model: "gpt-5.5", cwd: tmp, currentDate: "2026-06-09" }),
+      buildTokenCountLine({ ts: "2026-06-09T20:46:23.100Z", last: r0, total: r0 }),
+      buildTokenCountLine({ ts: "2026-06-09T20:46:22.900Z", last: l0, total: t1 }),
+      buildTokenCountLine({ ts: "2026-06-09T20:46:23.000Z", last: l1, total: t2 }),
+    ];
+    await fs.writeFile(rolloutPath, lines.join("\n") + "\n", "utf8");
+
+    const res = await parseRolloutIncremental({ rolloutFiles: [rolloutPath], cursors, queuePath });
+    // A backwards step is outside what the burst heuristic was measured
+    // against: the prefix ends permanently and every row is counted.
+    assert.equal(res.eventsAggregated, 3);
+  } finally {
+    await fs.rm(tmp, { recursive: true, force: true });
+  }
+});
+
+test("parseRolloutIncremental never drops genuine turns in a replay-free fork", async () => {
+  const tmp = await fs.mkdtemp(path.join(os.tmpdir(), "tokentracker-rollout-"));
+  try {
+    const rolloutPath = path.join(tmp, "rollout-2026-06-09T20-46-23-fork.jsonl");
+    const queuePath = path.join(tmp, "queue.jsonl");
+    const cursors = { version: 1, files: {}, updatedAt: null };
+
+    // A forked session that carries no replayed history: every token_count row is
+    // a genuine turn spaced multi-second apart. Nothing may be skipped.
+    const u = (i, o) => ({ input_tokens: i, cached_input_tokens: 0, output_tokens: o, reasoning_output_tokens: 0, total_tokens: i + o });
+    const a = u(50, 5);
+    const b = u(60, 6);
+    const totalA = a;
+    const totalB = { input_tokens: 110, cached_input_tokens: 0, output_tokens: 11, reasoning_output_tokens: 0, total_tokens: 121 };
+
+    const lines = [
+      buildSessionMetaLine({ model: "gpt-5.5", cwd: tmp, forkedFromId: "019e095c-c041-7b40-b7cb-43ddb153086c" }),
+      buildTurnContextLine({ model: "gpt-5.5", cwd: tmp, currentDate: "2026-06-09" }),
+      buildTokenCountLine({ ts: "2026-06-09T20:46:28.000Z", last: a, total: totalA }),
+      buildTokenCountLine({ ts: "2026-06-09T20:46:33.000Z", last: b, total: totalB }),
+    ];
+    await fs.writeFile(rolloutPath, lines.join("\n") + "\n", "utf8");
+
+    const res = await parseRolloutIncremental({ rolloutFiles: [rolloutPath], cursors, queuePath });
+    assert.equal(res.eventsAggregated, 2);
+    const queued = await readJsonLines(queuePath);
+    const total = queued.reduce((n, q) => n + q.total_tokens, 0);
+    assert.equal(total, a.total_tokens + b.total_tokens);
   } finally {
     await fs.rm(tmp, { recursive: true, force: true });
   }
@@ -4495,7 +4721,7 @@ async function readJsonLines(filePath) {
 
 function createHermesDb(dbPath, sessions) {
   require("node:fs").mkdirSync(path.dirname(dbPath), { recursive: true });
-  cp.execFileSync("sqlite3", [
+  sqliteCli.execFileSync("sqlite3", [
     dbPath,
     `CREATE TABLE sessions (
       id TEXT PRIMARY KEY,
@@ -4534,7 +4760,7 @@ function createHermesDb(dbPath, sessions) {
       s.cache_read_tokens || 0, s.cache_write_tokens || 0,
       s.reasoning_tokens || 0, s.message_count || 0,
     ].join(",");
-    cp.execFileSync("sqlite3", [
+    sqliteCli.execFileSync("sqlite3", [
       dbPath,
       `INSERT INTO sessions (id, source, model, started_at, ended_at, input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, reasoning_tokens, message_count) VALUES (${vals});`,
     ]);
@@ -4660,7 +4886,7 @@ test("parseHermesIncremental processes sessions incrementally", async () => {
     assert.equal(second.bucketsQueued, 0);
 
     // Add a third session and parse again — incremental
-    cp.execFileSync("sqlite3", [
+    sqliteCli.execFileSync("sqlite3", [
       dbPath,
       `INSERT INTO sessions (id, source, model, started_at, ended_at, input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, reasoning_tokens, message_count) VALUES ('sess_003', 'cli', 'gpt-5.4-mini', ${epoch2 + 3600}, ${epoch2 + 3700}, 500, 250, 0, 0, 0, 2);`,
     ]);
@@ -4691,7 +4917,7 @@ test("parseHermesIncremental re-reads cursor timestamp sessions so same-second i
     assert.equal(first.eventsAggregated, 1);
     assert.equal(cursors.hermes.lastCompletedStartedAt, epoch);
 
-    cp.execFileSync("sqlite3", [
+    sqliteCli.execFileSync("sqlite3", [
       dbPath,
       `INSERT INTO sessions (id, source, model, started_at, ended_at, input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, reasoning_tokens, message_count) VALUES ('sess_same_second', 'cli', 'gpt-5.4-mini', ${epoch}, ${epoch + 240}, 300, 150, 0, 0, 0, 2);`,
     ]);
@@ -5077,7 +5303,7 @@ test("parseHermesIncremental tracks real-time token growth for active sessions (
     assert.equal(cursors.hermes.lastCompletedStartedAt, epoch1);
 
     // Simulate Hermes updating the active session in real-time
-    cp.execFileSync("sqlite3", [
+    sqliteCli.execFileSync("sqlite3", [
       dbPath,
       `UPDATE sessions SET input_tokens = 8000, output_tokens = 400, cache_read_tokens = 2000, message_count = 10 WHERE id = 'sess_active';`,
     ]);
@@ -5108,7 +5334,7 @@ test("parseHermesIncremental tracks real-time token growth for active sessions (
     assert.equal(cursors.hermes.lastCompletedStartedAt, epoch1);
 
     // Now end the active session
-    cp.execFileSync("sqlite3", [
+    sqliteCli.execFileSync("sqlite3", [
       dbPath,
       `UPDATE sessions SET ended_at = ${epoch1 + 600}, input_tokens = 10000, output_tokens = 600, cache_read_tokens = 3000 WHERE id = 'sess_active';`,
     ]);
@@ -5145,7 +5371,7 @@ test("parseHermesIncremental ingests final deltas for active sessions older than
     assert.equal(cursors.hermes.lastCompletedStartedAt, activeEpoch);
     assert.equal(cursors.hermes.snapshots["sess_active_old"].in, 100);
 
-    cp.execFileSync("sqlite3", [
+    sqliteCli.execFileSync("sqlite3", [
       dbPath,
       `UPDATE sessions SET ended_at = ${activeEpoch + 3600}, input_tokens = 150, output_tokens = 25, message_count = 3 WHERE id = 'sess_active_old';`,
     ]);
@@ -6741,7 +6967,7 @@ test("parseWorkbuddyIncremental SQLite fallback emits cumulative deltas, not ful
   const tmp = await fs.mkdtemp(path.join(os.tmpdir(), "tt-workbuddy-sqlite-"));
   try {
     const dbPath = path.join(tmp, "workbuddy.db");
-    cp.execFileSync("sqlite3", [
+    sqliteCli.execFileSync("sqlite3", [
       dbPath,
       [
         "CREATE TABLE sessions (id TEXT PRIMARY KEY, cwd TEXT, model TEXT);",
@@ -6761,7 +6987,7 @@ test("parseWorkbuddyIncremental SQLite fallback emits cumulative deltas, not ful
     });
     assert.equal(first.eventsAggregated, 1);
 
-    cp.execFileSync("sqlite3", [
+    sqliteCli.execFileSync("sqlite3", [
       dbPath,
       "UPDATE session_usage SET used=150, updated_at=1780000010000 WHERE session_id='s1';",
     ]);
@@ -6781,7 +7007,7 @@ test("parseWorkbuddyIncremental SQLite fallback emits cumulative deltas, not ful
     assert.equal(queued[1].conversation_count, 1);
     assert.equal(cursors.workbuddy.sqliteSessions.s1.used, 150);
 
-    cp.execFileSync("sqlite3", [
+    sqliteCli.execFileSync("sqlite3", [
       dbPath,
       "UPDATE session_usage SET updated_at=1780000020000 WHERE session_id='s1';",
     ]);
@@ -6802,7 +7028,7 @@ test("parseWorkbuddyIncremental uses SQLite fallback when JSONL files are empty"
   const tmp = await fs.mkdtemp(path.join(os.tmpdir(), "tt-workbuddy-sqlite-empty-jsonl-"));
   try {
     const dbPath = path.join(tmp, "workbuddy.db");
-    cp.execFileSync("sqlite3", [
+    sqliteCli.execFileSync("sqlite3", [
       dbPath,
       [
         "CREATE TABLE sessions (id TEXT PRIMARY KEY, cwd TEXT, model TEXT);",
@@ -6841,7 +7067,7 @@ test("parseWorkbuddyIncremental keeps detailed JSONL authoritative over SQLite f
   const tmp = await fs.mkdtemp(path.join(os.tmpdir(), "tt-workbuddy-sqlite-detailed-"));
   try {
     const dbPath = path.join(tmp, "workbuddy.db");
-    cp.execFileSync("sqlite3", [
+    sqliteCli.execFileSync("sqlite3", [
       dbPath,
       [
         "CREATE TABLE sessions (id TEXT PRIMARY KEY, cwd TEXT, model TEXT);",
@@ -7110,11 +7336,11 @@ test("parseKiroCliIncremental canonicalizes Bedrock model IDs and re-buckets on 
       };
     }
 
-    cp.execFileSync("sqlite3", [
+    sqliteCli.execFileSync("sqlite3", [
       dbPath,
       "CREATE TABLE conversations_v2 (key TEXT, conversation_id TEXT, value TEXT, created_at INTEGER, updated_at INTEGER, PRIMARY KEY (key, conversation_id));",
     ]);
-    cp.execFileSync("sqlite3", [
+    sqliteCli.execFileSync("sqlite3", [
       dbPath,
       `INSERT INTO conversations_v2 VALUES ('project-a', 'conv-1', '${JSON.stringify(convValue(400, 80)).replace(/'/g, "''")}', 1771667600000, 1771667700000);`,
     ]);
@@ -7151,7 +7377,7 @@ test("parseKiroCliIncremental canonicalizes Bedrock model IDs and re-buckets on 
     // Mutate the request: Kiro rewrites the same request_id with larger
     // prompt/response. The parser must subtract the prior contribution and
     // add the new one — not skip forever.
-    cp.execFileSync("sqlite3", [
+    sqliteCli.execFileSync("sqlite3", [
       dbPath,
       `UPDATE conversations_v2 SET value = '${JSON.stringify(convValue(800, 160)).replace(/'/g, "''")}' WHERE conversation_id = 'conv-1';`,
     ]);
@@ -7229,7 +7455,7 @@ test("parseKiroCliIncremental retracts orphan session-file contribution when a c
       }),
     );
     await fs.writeFile(path.join(sessionsDir, `${convId}.jsonl`), "");
-    cp.execFileSync("sqlite3", [
+    sqliteCli.execFileSync("sqlite3", [
       dbPath,
       "CREATE TABLE conversations_v2 (key TEXT, conversation_id TEXT, value TEXT, created_at INTEGER, updated_at INTEGER, PRIMARY KEY (key, conversation_id));",
     ]);
@@ -7245,7 +7471,7 @@ test("parseKiroCliIncremental retracts orphan session-file contribution when a c
     // Run 2: SQLite now contains the conversation under conv_id=convId AND
     // continuation_id=convId. The retraction pass must subtract the old
     // session-file contribution before the SQLite row adds 100/200.
-    cp.execFileSync("sqlite3", [
+    sqliteCli.execFileSync("sqlite3", [
       dbPath,
       `INSERT INTO conversations_v2 VALUES ('proj', '${convId}', '${JSON.stringify(
         {
@@ -7330,7 +7556,7 @@ test("parseKiroCliIncremental retracts no-loop_id session-file entries via sessi
       }),
     );
     await fs.writeFile(path.join(sessionsDir, `${convId}.jsonl`), "");
-    cp.execFileSync("sqlite3", [
+    sqliteCli.execFileSync("sqlite3", [
       dbPath,
       "CREATE TABLE conversations_v2 (key TEXT, conversation_id TEXT, value TEXT, created_at INTEGER, updated_at INTEGER, PRIMARY KEY (key, conversation_id));",
     ]);
@@ -7344,7 +7570,7 @@ test("parseKiroCliIncremental retracts no-loop_id session-file entries via sessi
     assert.equal(firstCursor[reqKey].session_id, convId);
 
     // Migration into SQLite
-    cp.execFileSync("sqlite3", [
+    sqliteCli.execFileSync("sqlite3", [
       dbPath,
       `INSERT INTO conversations_v2 VALUES ('proj', '${convId}', '${JSON.stringify(
         {
@@ -7427,7 +7653,7 @@ test("parseKiroCliIncremental keeps newer session-file turns when older ones hav
       }),
     );
     await fs.writeFile(path.join(sessionsDir, `${convId}.jsonl`), "");
-    cp.execFileSync("sqlite3", [
+    sqliteCli.execFileSync("sqlite3", [
       dbPath,
       "CREATE TABLE conversations_v2 (key TEXT, conversation_id TEXT, value TEXT, created_at INTEGER, updated_at INTEGER, PRIMARY KEY (key, conversation_id));",
     ]);
@@ -7446,7 +7672,7 @@ test("parseKiroCliIncremental keeps newer session-file turns when older ones hav
 
     // Run 2: turn A has flushed to SQLite (conv_id=convId, message_id=msgA).
     // Turn B is still session-only.
-    cp.execFileSync("sqlite3", [
+    sqliteCli.execFileSync("sqlite3", [
       dbPath,
       `INSERT INTO conversations_v2 VALUES ('proj', '${convId}', '${JSON.stringify(
         {
@@ -7528,7 +7754,7 @@ test("parseKiroCliIncremental early-return path still runs cap + clamp (Bug-1)",
         },
       },
     };
-    cp.execFileSync("sqlite3", [
+    sqliteCli.execFileSync("sqlite3", [
       dbPath,
       "CREATE TABLE conversations_v2 (key TEXT, conversation_id TEXT, value TEXT, created_at INTEGER, updated_at INTEGER, PRIMARY KEY (key, conversation_id));",
     ]);
@@ -7587,11 +7813,11 @@ test("parseKiroCliIncremental never re-adds requests whose cursor entry was age-
         ],
       },
     };
-    cp.execFileSync("sqlite3", [
+    sqliteCli.execFileSync("sqlite3", [
       dbPath,
       "CREATE TABLE conversations_v2 (key TEXT, conversation_id TEXT, value TEXT, created_at INTEGER, updated_at INTEGER, PRIMARY KEY (key, conversation_id));",
     ]);
-    cp.execFileSync("sqlite3", [
+    sqliteCli.execFileSync("sqlite3", [
       dbPath,
       `INSERT INTO conversations_v2 VALUES ('proj', 'conv-old', '${JSON.stringify(conv).replace(/'/g, "''")}', 1, 2);`,
     ]);

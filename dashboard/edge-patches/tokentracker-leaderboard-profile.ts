@@ -570,6 +570,23 @@ export default async function (req: Request): Promise<Response> {
   const isSelf = Boolean(callerUserId && callerUserId === userId);
   const client = getClient();
 
+  // Achievements only need the precomputed badge rows. Keep this authenticated
+  // owner-only fast path before every profile/snapshot/hourly query below: the
+  // full response scans up to 365 days of raw hourly rows and can take seconds
+  // for a heavy user, while user_badges_full is a small indexed lookup.
+  if (url.searchParams.get("view") === "badges") {
+    if (!isSelf) return json({ error: "Forbidden" }, 403);
+    const { data, error } = await client.database.rpc("user_badges_full", {
+      p_user_id: userId,
+      p_include_unearned: true,
+    });
+    if (error) return json({ error: error.message || "badge lookup failed" }, 500);
+    return json({
+      badges: Array.isArray(data) ? data : [],
+      badges_include_unearned: true,
+    });
+  }
+
   // Privacy gate. Mirror the leaderboard list's exposure policy: if the user
   // already appears in the public snapshot table, their aggregate numbers are
   // visible to anyone scrolling the leaderboard — so the modal should not
@@ -589,8 +606,10 @@ export default async function (req: Request): Promise<Response> {
   }
 
   // Hero/identity row: pull display_name + avatar from profile, and
-  // anonymous/github flags + url from settings.
-  const [settingsRes, profileRes] = await Promise.all([
+  // anonymous/github flags + url from settings. Badges ride along in the same
+  // round-trip: unearned (tier-0 progress) rows are included ONLY for the
+  // verified owner. Fail-soft — a badges hiccup must not 500 the profile.
+  const [settingsRes, profileRes, badgesRes] = await Promise.all([
     client.database
       .from("tokentracker_user_settings")
       .select("leaderboard_anonymous, github_url, show_github_url")
@@ -601,7 +620,16 @@ export default async function (req: Request): Promise<Response> {
       .select("display_name, avatar_url")
       .eq("user_id", userId)
       .maybeSingle(),
+    client.database
+      .rpc("user_badges_full", { p_user_id: userId, p_include_unearned: isSelf })
+      .then(
+        (res: { data?: unknown; error?: unknown }) => res,
+        () => ({ data: null, error: true }),
+      ),
   ]);
+  const badges = Array.isArray((badgesRes as { data?: unknown }).data)
+    ? ((badgesRes as { data?: unknown }).data as Array<Record<string, unknown>>)
+    : [];
   const settings = (settingsRes.data || {}) as {
     leaderboard_anonymous?: boolean;
     github_url?: string | null;
@@ -814,5 +842,7 @@ export default async function (req: Request): Promise<Response> {
     by_provider: byProvider,
     heatmap,
     daily_trend: dailyTrend,
+    badges,
+    badges_include_unearned: isSelf,
   });
 }

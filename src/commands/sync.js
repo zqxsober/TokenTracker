@@ -76,6 +76,8 @@ const {
   parseRoocodeIncremental,
   resolveZedDbPath,
   parseZedIncremental,
+  resolveAnythingllmDbPath,
+  parseAnythingllmIncremental,
   resolveGooseDbPath,
   parseGooseIncremental,
   listDroidSettingsFiles,
@@ -170,6 +172,18 @@ const CLOUD_CONVERSATIONS_BACKFILL_KEY = "cloudConversationsBackfill_2026_06";
 // ~/.codex/archived_sessions/ which sync does not scan) — clearing its bucket
 // would lose that history (ref the v6 ground-truth-repair data-loss incident).
 const CODEX_RESCAN_DEDUP_REPAIR_KEY = "codexRescanDedupRepair_2026_06";
+// One-time repair (#169 follow-up): forked Codex rollouts replay the parent
+// session's token history into the child file, and until the same-day burst
+// detector landed in rollout.js the parser counted those replayed rows as live
+// usage (PR #169's date guard only caught cross-day forks). Cursors sit at EOF
+// on every already-parsed file, so the forward fix alone never corrects the
+// inflated history. This re-runs the exact #187 guarded rebuild under a new key
+// — the rebuild re-parses every codex file with the CURRENT (fork-aware)
+// parser, so replay rows are excluded — and inherits all its safety properties
+// (unreproducible-session skip, atomic throwaway rebuild, queue strip, upload
+// offset reset for the cloud overwrite). Pre-gated: installs with no forked
+// rollout on disk carry no fork phantom and mark done without the rebuild.
+const CODEX_FORK_REPLAY_REPAIR_KEY = "codexForkReplayRepair_2026_07";
 const DROID_DUP_SESSION_REPAIR_KEY = "droidDupSessionInflationRepair_2026_06";
 const CODEX_COLD_SCAN_AUDIT_INTERVAL_MS = 24 * 60 * 60 * 1000;
 const CODEX_COLD_SCAN_AUDIT_MAX_SYNCS = 288;
@@ -188,6 +202,7 @@ const AUTO_SYNC_SOURCE_ALIASES = new Map([
 ]);
 const AUTO_SYNC_SOURCES = new Set([
   "antigravity",
+  "anythingllm",
   "claude",
   "codebuddy",
   "codex",
@@ -270,8 +285,10 @@ function mergeCopilotAppDbStates(primary = {}, alias = {}) {
   return { ...primary, ...newer, sessionTotals };
 }
 
-async function cmdSync(argv) {
+async function cmdSync(argv, context = {}) {
   const opts = parseArgs(argv);
+  const diagnostics = context && typeof context === "object" ? context.diagnostics : null;
+  const syncDiagnostics = diagnostics && typeof diagnostics === "object" ? diagnostics : null;
   const home = os.homedir();
   const { trackerDir } = await resolveTrackerPaths({ home });
 
@@ -327,11 +344,18 @@ async function cmdSync(argv) {
 
     const autoSourceScope = resolveAutoSourceScope(opts);
     const isBackgroundLightweightSync = opts.auto && opts.background && !opts.drain;
+    const isBackgroundAllLocalSync = isBackgroundLightweightSync && opts.allLocalSources;
     const isFullSourceScan = !autoSourceScope && !isBackgroundLightweightSync;
     const sourceAllowed = (...sources) => {
       if (isBackgroundLightweightSync) {
         if (autoSourceScope) {
-          return BACKGROUND_AUTO_SYNC_SOURCES.has(autoSourceScope) && sources.includes(autoSourceScope);
+          return (
+            (isBackgroundAllLocalSync || BACKGROUND_AUTO_SYNC_SOURCES.has(autoSourceScope)) &&
+            sources.includes(autoSourceScope)
+          );
+        }
+        if (isBackgroundAllLocalSync) {
+          return sources.some((source) => AUTO_SYNC_SOURCES.has(source));
         }
         return sources.some((source) => BACKGROUND_AUTO_SYNC_SOURCES.has(source));
       }
@@ -395,13 +419,22 @@ async function cmdSync(argv) {
 
     if (isFullSourceScan) {
       await migrateRolloutCumulativeDeltaBuckets({ cursors, queuePath, rolloutFiles });
-      await repairCodexRescanInflation({
+      const codexRescanRepairRan = await repairCodexRescanInflation({
         cursors,
         queuePath,
         queueStatePath,
         projectQueuePath,
         projectQueueStatePath,
         rolloutFiles,
+      });
+      await repairCodexForkReplayInflation({
+        cursors,
+        queuePath,
+        queueStatePath,
+        projectQueuePath,
+        projectQueueStatePath,
+        rolloutFiles,
+        legacyRepairRan: codexRescanRepairRan,
       });
       await repairDroidDuplicateSessionInflation({ cursors, queuePath, queueStatePath });
       await repairMimoClaudeMislabel({
@@ -423,6 +456,7 @@ async function cmdSync(argv) {
           cursors,
           projectEnabled: true,
           auditDue: codexColdAuditDue,
+          diagnostics: syncDiagnostics,
         })
       : { rolloutFiles, skipped: 0 };
     const rolloutFilesForParse = codexColdFilter.rolloutFiles;
@@ -445,6 +479,7 @@ async function cmdSync(argv) {
         cursors,
         queuePath,
         projectQueuePath,
+        diagnostics: syncDiagnostics,
         onProgress: (p) => {
           if (!progress?.enabled) return;
           const pct = p.total > 0 ? p.index / p.total : 1;
@@ -820,6 +855,25 @@ async function cmdSync(argv) {
           `Parsing ${label} ${renderBar(pct)} ${formatNumber(p.index)}/${formatNumber(p.total)} records | buckets ${formatNumber(p.bucketsQueued)}`,
         );
       };
+    }
+
+    // ── AnythingLLM Desktop (workspace_chats.response.metrics) ──
+    let anythingllmResult = { recordsProcessed: 0, eventsAggregated: 0, bucketsQueued: 0 };
+    if (sourceAllowed("anythingllm")) {
+      const anythingllmDbPath = resolveAnythingllmDbPath(process.env);
+      if (anythingllmDbPath && fssync.existsSync(anythingllmDbPath)) {
+        if (progress?.enabled) progress.start(`Parsing AnythingLLM ${renderBar(0)} | buckets 0`);
+        try {
+          anythingllmResult = await parseAnythingllmIncremental({
+            dbPath: anythingllmDbPath,
+            cursors,
+            queuePath,
+            onProgress: makeProviderProgress("AnythingLLM"),
+          });
+        } catch (err) {
+          warnProviderParseFailure("AnythingLLM", err, opts);
+        }
+      }
     }
 
     // ── Kilo Code VS Code extension (Cline-style ui_messages.json) ──
@@ -1798,6 +1852,12 @@ async function cmdSync(argv) {
 
     cursors.updatedAt = new Date().toISOString();
     await writeJson(cursorsPath, cursors);
+    if (syncDiagnostics) {
+      const cursorStat = await fs.stat(cursorsPath);
+      syncDiagnostics.cursor_commits = Number(syncDiagnostics.cursor_commits || 0) + 1;
+      syncDiagnostics.cursor_bytes = Number(syncDiagnostics.cursor_bytes || 0) + cursorStat.size;
+      syncDiagnostics.cursor_path = cursorsPath;
+    }
     if (grokHookSignalConsumed && grokHookSignalPath) {
       await fs.unlink(grokHookSignalPath).catch(() => {});
     }
@@ -1850,6 +1910,10 @@ async function cmdSync(argv) {
         if (!opts.auto) {
           process.stderr.write(`Upload error: ${e?.message || e}\n`);
         }
+        // `sync --drain` is the readiness boundary for first-time cloud view:
+        // callers must not treat a swallowed upload failure as a completed
+        // historical backfill and switch away from the intact local data.
+        if (opts.drain) throw e;
       }
     }
 
@@ -1898,6 +1962,7 @@ async function cmdSync(argv) {
         craftResult.recordsProcessed +
         grokResult.recordsProcessed +
         copilotResult.recordsProcessed +
+        anythingllmResult.recordsProcessed +
         kiloResult.recordsProcessed +
         mimoResult.recordsProcessed +
         zcodeResult.recordsProcessed +
@@ -1926,6 +1991,7 @@ async function cmdSync(argv) {
         craftResult.bucketsQueued +
         grokResult.bucketsQueued +
         copilotResult.bucketsQueued +
+        anythingllmResult.bucketsQueued +
         kiloResult.bucketsQueued +
         mimoResult.bucketsQueued +
         zcodeResult.bucketsQueued +
@@ -1974,6 +2040,7 @@ function parseArgs(argv) {
     source: null,
     drain: false,
     background: false,
+    allLocalSources: false,
     repairGrok: false,
   };
   for (let i = 0; i < argv.length; i++) {
@@ -1989,6 +2056,7 @@ function parseArgs(argv) {
     else if (a.startsWith("--source=")) out.source = normalizeSyncSource(a.slice("--source=".length));
     else if (a === "--drain") out.drain = true;
     else if (a === "--background" || a === "--lightweight") out.background = true;
+    else if (a === "--all-local-sources") out.allLocalSources = true;
     else if (a === "--repair-grok") out.repairGrok = true;
     else throw new Error(`Unknown option: ${a}`);
   }
@@ -2064,6 +2132,7 @@ module.exports = {
   migrateCursorUnknownBuckets,
   migrateRolloutCumulativeDeltaBuckets,
   repairCodexRescanInflation,
+  repairCodexForkReplayInflation,
   repairDroidDuplicateSessionInflation,
   repairMimoClaudeMislabel,
   reincludeClaudeMemObserverFiles,
@@ -2076,6 +2145,7 @@ module.exports = {
   CURSOR_UNKNOWN_MIGRATION_KEY,
   ROLLOUT_CUMULATIVE_DELTA_MIGRATION_KEY,
   CODEX_RESCAN_DEDUP_REPAIR_KEY,
+  CODEX_FORK_REPLAY_REPAIR_KEY,
   DROID_DUP_SESSION_REPAIR_KEY,
   CLAUDE_MEM_OBSERVER_REINCLUDE_KEY,
   GROK_APPEND_ONLY_REPAIR_MIGRATION_KEY,
@@ -3058,6 +3128,11 @@ async function migrateRolloutCumulativeDeltaBuckets({ cursors, queuePath, rollou
       delete cursors.files[filePath];
     }
   }
+  // The migration clears Codex buckets and reparses the discovered corpus from
+  // byte zero. Persisted event keys belong to the cleared buckets, so retaining
+  // them can suppress the rebuild when a moved session still has an old path
+  // cursor. Rebuild the hash inventory together with the buckets.
+  cursors.codexHashes = [];
 
   const buckets = cursors.hourly?.buckets;
   const retractions = [];
@@ -3124,6 +3199,11 @@ async function repairCodexRescanInflation({
   projectQueuePath,
   projectQueueStatePath,
   rolloutFiles,
+  // The fork-replay repair (#169 follow-up) re-runs this exact rebuild under
+  // its own key: the rebuild always uses the CURRENT parser, so any parser fix
+  // shipped since the last run is applied to the rebuilt history.
+  migrationKey = CODEX_RESCAN_DEDUP_REPAIR_KEY,
+  uploadNote = "reset_after_codex_rescan_dedup_2026_06",
 }) {
   if (!cursors || typeof cursors !== "object") return false;
   const migrations = (cursors.migrations ||= {});
@@ -3134,7 +3214,7 @@ async function repairCodexRescanInflation({
   // found). Treating the skip sentinel as "done" is what left users like #187
   // permanently stuck on the inflated value after upgrading (the key was truthy
   // so the guard never got a second chance).
-  const priorRepair = migrations[CODEX_RESCAN_DEDUP_REPAIR_KEY];
+  const priorRepair = migrations[migrationKey];
   if (priorRepair && !(typeof priorRepair === "object" && priorRepair.skipped)) return false;
 
   // Codex session files THIS sync discovered (source === "codex").
@@ -3170,7 +3250,7 @@ async function repairCodexRescanInflation({
       if (codexFileSet.has(fp)) continue; // exact file re-scanned this run
       const id = codexSessionIdFromPath(fp);
       if (id && scannedSessionIds.has(id)) continue; // same session scanned elsewhere (moved)
-      migrations[CODEX_RESCAN_DEDUP_REPAIR_KEY] = {
+      migrations[migrationKey] = {
         skipped: true,
         reason: "codex_session_unreproducible",
         at: new Date().toISOString(),
@@ -3429,7 +3509,7 @@ async function repairCodexRescanInflation({
     }
     uploadState.offset = 0;
     uploadState.updatedAt = new Date().toISOString();
-    uploadState.note = "reset_after_codex_rescan_dedup_2026_06";
+    uploadState.note = uploadNote;
     await fs.writeFile(queueStatePath, JSON.stringify(uploadState));
   }
   if (projectRepairEnabled && typeof projectQueueStatePath === "string" && projectQueueStatePath) {
@@ -3441,12 +3521,138 @@ async function repairCodexRescanInflation({
     }
     uploadState.offset = 0;
     uploadState.updatedAt = new Date().toISOString();
-    uploadState.note = "reset_after_codex_rescan_dedup_2026_06";
+    uploadState.note = uploadNote;
     await fs.writeFile(projectQueueStatePath, JSON.stringify(uploadState));
   }
 
-  migrations[CODEX_RESCAN_DEDUP_REPAIR_KEY] = new Date().toISOString();
+  migrations[migrationKey] = new Date().toISOString();
   return true;
+}
+
+// #169 follow-up: repair the historical inflation left by same-day forked
+// Codex rollout replays (see CODEX_FORK_REPLAY_REPAIR_KEY). Delegates to the
+// #187 guarded rebuild with the fork-repair key.
+async function repairCodexForkReplayInflation({
+  cursors,
+  queuePath,
+  queueStatePath,
+  projectQueuePath,
+  projectQueueStatePath,
+  rolloutFiles,
+  // True when the #187 repair ran its rebuild earlier in THIS sync: that
+  // rebuild already used the fork-aware parser, so the history is clean and a
+  // second rebuild would be pure waste.
+  legacyRepairRan = false,
+}) {
+  if (!cursors || typeof cursors !== "object") return false;
+  const migrations = (cursors.migrations ||= {});
+  // Same completed-vs-skipped semantics as the #187 repair: an ISO string is
+  // final, a {skipped:true} sentinel retries (the skip condition can clear).
+  const prior = migrations[CODEX_FORK_REPLAY_REPAIR_KEY];
+  if (prior && !(typeof prior === "object" && prior.skipped)) return false;
+
+  if (legacyRepairRan) {
+    migrations[CODEX_FORK_REPLAY_REPAIR_KEY] = new Date().toISOString();
+    return false;
+  }
+
+  // Pre-gate: fork phantom can only exist on installs that have (or had) a
+  // forked rollout. Scanning file heads is cheap; the rebuild re-parses every
+  // codex file. Files forked AFTER the parser fix shipped never accrue
+  // phantom, so a definitive "no forks" verdict may finalize — but ONLY when
+  // this scan can actually stand for the install's whole codex history:
+  //   1. every candidate head was readable (an unreadable candidate could be
+  //      the one forked rollout), AND
+  //   2. every codex session recorded in cursors is covered by THIS scan's
+  //      file list (same UUID-keyed reproducibility rule as the #187 guard).
+  //      A forked rollout can be real yet absent from one run's rolloutFiles —
+  //      WSL/native split probing, a temporarily missing ~/.codex, a deleted
+  //      file whose phantom is already in history — and finalizing off such a
+  //      partial view would permanently foreclose the repair this migration
+  //      exists to perform, while the guarded repair itself would only have
+  //      deferred retryably.
+  // Either failure defers with the retryable {skipped:true} sentinel.
+  const forkScan = await scanForForkedCodexRollout(rolloutFiles);
+  if (!forkScan.forked) {
+    if (forkScan.indeterminate) {
+      migrations[CODEX_FORK_REPLAY_REPAIR_KEY] = {
+        skipped: true,
+        reason: "fork_scan_indeterminate",
+        at: new Date().toISOString(),
+      };
+      return false;
+    }
+    const scannedSessionIds = new Set();
+    const scannedPaths = new Set();
+    for (const entry of Array.isArray(rolloutFiles) ? rolloutFiles : []) {
+      const fp = typeof entry === "string" ? entry : entry?.path;
+      const src = typeof entry === "string" ? "codex" : String(entry?.source || "codex");
+      if (!fp || src !== "codex") continue;
+      scannedPaths.add(fp);
+      const id = codexSessionIdFromPath(fp);
+      if (id) scannedSessionIds.add(id);
+    }
+    if (cursors.files && typeof cursors.files === "object") {
+      for (const fp of Object.keys(cursors.files)) {
+        if (!isCodexSessionCursorPath(fp)) continue;
+        if (scannedPaths.has(fp)) continue;
+        const id = codexSessionIdFromPath(fp);
+        if (id && scannedSessionIds.has(id)) continue;
+        migrations[CODEX_FORK_REPLAY_REPAIR_KEY] = {
+          skipped: true,
+          reason: "codex_history_not_covered",
+          at: new Date().toISOString(),
+        };
+        return false;
+      }
+    }
+    migrations[CODEX_FORK_REPLAY_REPAIR_KEY] = new Date().toISOString();
+    return false;
+  }
+
+  return repairCodexRescanInflation({
+    cursors,
+    queuePath,
+    queueStatePath,
+    projectQueuePath,
+    projectQueueStatePath,
+    rolloutFiles,
+    migrationKey: CODEX_FORK_REPLAY_REPAIR_KEY,
+    uploadNote: "reset_after_codex_fork_replay_2026_07",
+  });
+}
+
+// Scans codex rollout heads for the fork marker. The child session_meta (with
+// forked_from_id) is the FIRST line of a forked rollout — observed at byte
+// offset ≤169 across every local sample — so a bounded head read is
+// sufficient. 64KB leaves ample margin for long base_instructions preceding
+// it; a substring false positive (the marker quoted in unrelated head content)
+// only costs one redundant guarded rebuild, never data. Tri-state result:
+// {forked:true} on a hit, {forked:false, indeterminate:false} only when every
+// candidate was inspected, {forked:false, indeterminate:true} when any head
+// read failed — the caller must not finalize "no forks" off a failed read.
+async function scanForForkedCodexRollout(rolloutFiles) {
+  const HEAD_BYTES = 65536;
+  let indeterminate = false;
+  for (const entry of Array.isArray(rolloutFiles) ? rolloutFiles : []) {
+    const fp = typeof entry === "string" ? entry : entry?.path;
+    const src = typeof entry === "string" ? "codex" : String(entry?.source || "codex");
+    if (!fp || src !== "codex") continue;
+    let fh = null;
+    try {
+      fh = await fs.open(fp, "r");
+      const buf = Buffer.alloc(HEAD_BYTES);
+      const { bytesRead } = await fh.read(buf, 0, HEAD_BYTES, 0);
+      if (buf.toString("utf8", 0, bytesRead).includes('"forked_from_id"')) {
+        return { forked: true, indeterminate: false };
+      }
+    } catch (_e) {
+      indeterminate = true;
+    } finally {
+      if (fh) await fh.close().catch(() => {});
+    }
+  }
+  return { forked: false, indeterminate };
 }
 
 function isCodexSessionCursorPath(filePath) {

@@ -77,8 +77,8 @@ landing.cta.secondary,landing,LandingPage,LandingPage,cta_secondary,"GitHub",,ac
 
 
 
-landing.v2.hero.title_line1,landing,LandingPage,MarketingLanding,hero_title_1,"TRACK ALL YOUR",,active
-landing.v2.hero.title_line2,landing,LandingPage,MarketingLanding,hero_title_2,"AI TOKENS",,active
+landing.v2.hero.title_line1,landing,LandingPage,MarketingLanding,hero_title_1,"TRACK EVERY",,active
+landing.v2.hero.title_line2,landing,LandingPage,MarketingLanding,hero_title_2,"AI TOKEN",,active
 landing.v2.install.mac_cta,landing,LandingPage,MarketingLanding,mac_cta,"Download for macOS",,active
 landing.v2.install.win_cta,landing,LandingPage,MarketingLanding,win_cta,"Download for Windows",,active
 landing.v2.install.desktop_cta,landing,LandingPage,MarketingLanding,desktop_cta,"Download desktop app",,active
@@ -92,7 +92,8 @@ landing.v2.nav.status,landing,LandingPage,MarketingLanding,nav_status,"Status",,
 landing.v2.nav.github,landing,LandingPage,MarketingLanding,nav_github,"GitHub",,active
 landing.v2.cta.primary,landing,LandingPage,MarketingLanding,cta_primary,"Dashboard",,active
 landing.v2.hero.subtagline,landing,LandingPage,MarketingLanding,hero_subtagline,"Automatically monitor token usage across Claude Code, Cursor, Codex, and more. Local-first, privacy-focused, and zero manual configuration.",,active
-landing.v3.hero.kicker,landing,LandingPage,HeroSection,hero_kicker,"Open source · Local-first · Realtime",,active
+landing.v3.hero.kicker,landing,LandingPage,HeroSection,hero_kicker,"Desktop pet · 4 widgets · Achievements",,active
+landing.v3.hero.subtitle,landing,LandingPage,HeroSection,hero_subtitle,"A living desktop companion powered by real activity from 27 AI coding tools — local-first, open source, and private by design.",,active
 landing.v3.hero.stat_label,landing,LandingPage,HeroSection,hero_stat_label,"Tokens tracked by the community",,active
 landing.v3.hero.scroll_hint,landing,LandingPage,HeroSection,hero_scroll_hint,"Scroll",,active
 landing.v3.stats.devs_syncing,landing,LandingPage,HeroSection,stats_devs_syncing,"{{count}} developers syncing",,active
@@ -432,6 +433,10 @@ settings.appearance.theme.dark,ui,SettingsPage,SettingsPage,theme_dark,"Dark",,a
 settings.appearance.theme.system,ui,SettingsPage,SettingsPage,theme_system,"System",,active
 settings.appearance.currency.label,ui,SettingsPage,SettingsPage,currency_label,"Currency",,active
 settings.appearance.currency.hint,ui,SettingsPage,SettingsPage,currency_hint,"Select the display currency for usage costs.",,active
+settings.appearance.token_format.label,ui,SettingsPage,SettingsPage,token_format_label,"Token numbers",,active
+settings.appearance.token_format.hint,ui,SettingsPage,SettingsPage,token_format_hint,"Apply K/M/B or full numbers everywhere. Hover compact values to see the exact number.",,active
+settings.appearance.token_format.compact,ui,SettingsPage,SettingsPage,token_format_compact,"Compact",,active
+settings.appearance.token_format.full,ui,SettingsPage,SettingsPage,token_format_full,"Full",,active
 settings.appearance.currency.opt.usd,ui,SettingsPage,SettingsPage,currency_opt_usd,"USD ($)",,active
 settings.appearance.currency.opt.eur,ui,SettingsPage,SettingsPage,currency_opt_eur,"EUR (€)",,active
 settings.appearance.currency.opt.gbp,ui,SettingsPage,SettingsPage,currency_opt_gbp,"GBP (£)",,active
@@ -481,7 +486,7 @@ leaderboard.pagination.page_size_label,ui,LeaderboardPage,LeaderboardPage,page_s
 leaderboard.github.tooltipAction,ui,LeaderboardPage,LeaderboardPage,github_tooltip_action,"Click to open GitHub profile",,active
 leaderboard.github.tooltipPrefix,ui,LeaderboardPage,LeaderboardPage,github_tooltip_prefix,"Set yours in",,active
 leaderboard.github.tooltipSettingsLink,ui,LeaderboardPage,LeaderboardPage,github_tooltip_link,"Settings",,active
-leaderboard.github.tooltipSuffix,ui,LeaderboardPage,LeaderboardPage,github_tooltip_suffix," to appear here",,active
+leaderboard.github.tooltipSuffix,ui,LeaderboardPage,LeaderboardPage,github_tooltip_suffix,"to appear here",,active
 leaderboard.summary.percentile,ui,LeaderboardPage,LeaderboardMeChip,summary_percentile,"Top {{p}}%",,active
 leaderboard.summary.jump_to_me,ui,LeaderboardPage,LeaderboardMeChip,summary_jump_to_me,"Jump to my row",,active
 leaderboard.summary.view_profile,ui,LeaderboardPage,LeaderboardMeChip,summary_view_profile,"View your profile",,active
@@ -1139,3 +1144,57 @@ pet.import.busy,dashboard,PetPage,PetPage,import_busy,"Importing…",,active
 pet.format.v2,dashboard,PetPage,PetPage,format_v2,"V2",,active
 pet.import.removed,dashboard,PetPage,PetPage,import_removed,"Imported pet removed.",,active
 pet.import.url_label,dashboard,PetPage,PetPage,import_url_label,"Codex Pets URL or pet id",,active
+nav.achievements,shared,*,Sidebar,nav_achievements,"Achievements",,active
+achievements.section.title,dashboard,*,AchievementsSection,section_title,"Achievements",,active
+achievements.page.title,dashboard,AchievementsPage,AchievementsPage,page_title,"Achievements",,active
+achievements.page.local_note,dashboard,AchievementsPage,AchievementsPage,local_note,"Project and night-owl badges stay on this device.",,active
+achievements.signin.prompt,dashboard,AchievementsPage,AchievementsPage,signin_prompt,"Sign in to earn cloud achievements and show them on the leaderboard.",,active
+achievements.mini.tooltip,dashboard,LeaderboardPage,BadgeMini,mini_tooltip,"{{name}} — {{tier}}",,active
+achievements.badge.aria,dashboard,*,AchievementsSection,badge_aria,"{{name}} — {{tier}}",,active
+achievements.tier.bronze,dashboard,*,AchievementBadge,tier_bronze,"Bronze",,active
+achievements.tier.silver,dashboard,*,AchievementBadge,tier_silver,"Silver",,active
+achievements.tier.gold,dashboard,*,AchievementBadge,tier_gold,"Gold",,active
+achievements.tier.diamond,dashboard,*,AchievementBadge,tier_diamond,"Diamond",,active
+achievements.modal.locked,dashboard,*,BadgeDetailModal,locked,"Locked",,active
+achievements.modal.achieved_label,dashboard,*,BadgeDetailModal,achieved_label,"Achieved",,active
+achievements.modal.value_label,dashboard,*,BadgeDetailModal,value_label,"Current value",,active
+achievements.modal.progress_to_next,dashboard,*,BadgeDetailModal,progress_to_next,"Progress to {{tier}}",,active
+achievements.modal.max_tier,dashboard,*,BadgeDetailModal,max_tier,"Max tier reached",,active
+achievements.modal.close,dashboard,*,BadgeDetailModal,close,"Close",,active
+achievements.modal.tier_history,dashboard,*,BadgeDetailModal,tier_history,"Tier history",,active
+achievements.modal.coin_aria,dashboard,*,BadgeDetailModal,coin_aria,"{{name}} badge coin — drag or use arrow keys to spin",,active
+achievements.modal.issue_number,dashboard,*,BadgeDetailModal,issue_number,"No.{{number}}",,active
+achievements.badge.token_titan.name,dashboard,*,AchievementsSection,token_titan_name,"Token Titan",,active
+achievements.badge.token_titan.desc,dashboard,*,BadgeDetailModal,token_titan_desc,"Accumulate lifetime tokens across all your AI tools.",,active
+achievements.badge.big_day.name,dashboard,*,AchievementsSection,big_day_name,"Big Day",,active
+achievements.badge.big_day.desc,dashboard,*,BadgeDetailModal,big_day_desc,"Burn through a massive number of tokens in a single day.",,active
+achievements.badge.wordsmith.name,dashboard,*,AchievementsSection,wordsmith_name,"Wordsmith",,active
+achievements.badge.wordsmith.desc,dashboard,*,BadgeDetailModal,wordsmith_desc,"Accumulate output tokens — the code and words your AI actually writes.",,active
+achievements.badge.marathoner.name,dashboard,*,AchievementsSection,marathoner_name,"Marathoner",,active
+achievements.badge.marathoner.desc,dashboard,*,BadgeDetailModal,marathoner_desc,"Rack up active days over your tracking history.",,active
+achievements.badge.streak.name,dashboard,*,AchievementsSection,streak_name,"On Fire",,active
+achievements.badge.streak.desc,dashboard,*,BadgeDetailModal,streak_desc,"Keep an unbroken daily usage streak alive.",,active
+achievements.badge.weekend_warrior.name,dashboard,*,AchievementsSection,weekend_warrior_name,"Weekend Warrior",,active
+achievements.badge.weekend_warrior.desc,dashboard,*,BadgeDetailModal,weekend_warrior_desc,"Keep shipping on Saturdays and Sundays.",,active
+achievements.badge.momentum.name,dashboard,*,AchievementsSection,momentum_name,"Momentum",,active
+achievements.badge.momentum.desc,dashboard,*,BadgeDetailModal,momentum_desc,"Multiply your weekly usage over the previous week.",,active
+achievements.badge.polyglot.name,dashboard,*,AchievementsSection,polyglot_name,"Model Polyglot",,active
+achievements.badge.polyglot.desc,dashboard,*,BadgeDetailModal,polyglot_desc,"Put many different models to work.",,active
+achievements.badge.trendsetter.name,dashboard,*,AchievementsSection,trendsetter_name,"Trendsetter",,active
+achievements.badge.trendsetter.desc,dashboard,*,BadgeDetailModal,trendsetter_desc,"Adopt new models within their first week in the wild.",,active
+achievements.badge.multitool.name,dashboard,*,AchievementsSection,multitool_name,"Multitool",,active
+achievements.badge.multitool.desc,dashboard,*,BadgeDetailModal,multitool_desc,"Track usage across many AI coding tools.",,active
+achievements.badge.podium.name,dashboard,*,AchievementsSection,podium_name,"Podium",,active
+achievements.badge.podium.desc,dashboard,*,BadgeDetailModal,podium_desc,"Climb the all-time leaderboard.",,active
+achievements.badge.veteran.name,dashboard,*,AchievementsSection,veteran_name,"Veteran",,active
+achievements.badge.veteran.desc,dashboard,*,BadgeDetailModal,veteran_desc,"Stick around — counted from your first tracked day.",,active
+achievements.badge.project_hopper.name,dashboard,*,AchievementsSection,project_hopper_name,"Project Hopper",,active
+achievements.badge.project_hopper.desc,dashboard,*,BadgeDetailModal,project_hopper_desc,"Spread your tokens across many projects.",,active
+achievements.badge.project_devotion.name,dashboard,*,AchievementsSection,project_devotion_name,"Project Devotion",,active
+achievements.badge.project_devotion.desc,dashboard,*,BadgeDetailModal,project_devotion_desc,"Pour tokens into a single beloved project.",,active
+achievements.badge.night_owl.name,dashboard,*,AchievementsSection,night_owl_name,"Night Owl",,active
+achievements.badge.night_owl.desc,dashboard,*,BadgeDetailModal,night_owl_desc,"Code in the small hours between midnight and 6 AM.",,active
+achievements.signin.action,dashboard,AchievementsPage,AchievementsPage,signin_action,"Sign in",,active
+achievements.scope.local,dashboard,*,AchievementsSection,scope_local,"Local",,active
+achievements.page.suggest,dashboard,AchievementsPage,AchievementsPage,suggest,"Have an idea for a new badge?",,active
+achievements.page.suggest_link,dashboard,AchievementsPage,AchievementsPage,suggest_link,"Suggest it on GitHub",,active
