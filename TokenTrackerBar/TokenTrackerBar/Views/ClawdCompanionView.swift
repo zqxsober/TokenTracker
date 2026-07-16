@@ -9,6 +9,7 @@ struct ClawdCompanionView: View {
     enum Layout { case dashboard, floating }
 
     @ObservedObject var viewModel: DashboardViewModel
+    @Environment(\.colorScheme) private var colorScheme
     var layout: Layout = .dashboard
     /// Floating desktop pet only — wired up by `DesktopPetWindowController`.
     var onRequestDashboard: (() -> Void)? = nil
@@ -27,6 +28,7 @@ struct ClawdCompanionView: View {
     /// Appearance is shared with the floating pet so the popover changes immediately.
     @ObservedObject private var characterStore = PetCharacterStore.shared
     @ObservedObject private var petCatalog = PetCatalog.shared
+    @ObservedObject private var limitsSettings = LimitsSettingsStore.shared
 
     /// Floating pet: briefly reveal the quip bubble after a tap (hover shows data instead).
     @State private var floatingBubbleShown = false
@@ -43,6 +45,7 @@ struct ClawdCompanionView: View {
     @State private var syncSpinStopTask: Task<Void, Never>?
     @State private var hoveringSync = false
     @State private var hoveringCharacter = false
+    @State private var menuBarMetricIDs = MenuBarDisplayPreferences.read()
     @State private var tapOverrideState: ClawdState?
     @State private var idleVariant: ClawdState = .idleLiving
     @State private var lastTokens = 0
@@ -103,23 +106,15 @@ struct ClawdCompanionView: View {
                 }
             }
         }
+        .onReceive(NotificationCenter.default.publisher(for: .nativeSettingsChanged)) { _ in
+            menuBarMetricIDs = MenuBarDisplayPreferences.read()
+        }
     }
 
     /// Menu-bar popover header: character + bubble + sync button in a row.
     private var dashboardContent: some View {
         HStack(alignment: .center, spacing: 10) {
-            characterView
-                .frame(width: 15 * px, height: 16 * px)
-                .modifier(ActionModifier(action: currentAction))
-                .modifier(ClawdHoverModifier(hoveringCharacter: $hoveringCharacter, onActive: { loc in
-                    let mid = 15 * px / 2
-                    hoverSide = loc.x < mid - 10 ? .left : (loc.x > mid + 10 ? .right : .center)
-                    updateLookDirection(at: loc, in: CGSize(width: 15 * px, height: 16 * px))
-                }, onEnded: {
-                    hoverSide = .none
-                    hoverDirectionIndex = nil
-                }))
-                .onTapGesture { handleTap() }
+            dashboardProviderIcon
 
             bubbleView
                 .id("quip-\(quipIndex)")
@@ -132,6 +127,94 @@ struct ClawdCompanionView: View {
         .padding(.horizontal, 20)
         .padding(.top, 16)
         .padding(.bottom,-8)
+    }
+
+    /// Matches the popover header to the provider represented by the leading
+    /// menu-bar metric. Global token/cost metrics fall back to the first visible,
+    /// healthy limits provider so the header still reflects the active account.
+    private var dashboardProviderID: String? {
+        let leadingProvider = MenuBarDisplayPreferences.leadingProvider(
+            for: menuBarMetricIDs
+        )
+        guard let limits = viewModel.usageLimits else { return leadingProvider }
+
+        if let leadingProvider,
+           limitsSettings.isVisible(leadingProvider),
+           limits.isProviderAvailable(leadingProvider) {
+            return leadingProvider
+        }
+        return limitsSettings.providerOrder.first {
+            limitsSettings.isVisible($0) && limits.isProviderAvailable($0)
+        }
+    }
+
+    @ViewBuilder
+    private var dashboardProviderIcon: some View {
+        if let providerID = dashboardProviderID,
+           let bundledImage = bundledProviderIcon(for: providerID) {
+            Image(nsImage: bundledImage)
+                .resizable()
+                .interpolation(.high)
+                .scaledToFit()
+                .frame(width: 48, height: 48)
+                .frame(width: 15 * px, height: 16 * px)
+        } else if let providerID = dashboardProviderID,
+                  let assetName = providerAssetName(for: providerID),
+                  let assetImage = NSImage(named: assetName) {
+            Image(nsImage: assetImage)
+                .renderingMode(providerID == "codex" ? .template : .original)
+                .resizable()
+                .interpolation(.high)
+                .scaledToFit()
+                .foregroundStyle(.primary)
+                .frame(width: 48, height: 48)
+                .frame(width: 15 * px, height: 16 * px)
+        } else {
+            characterView
+                .frame(width: 15 * px, height: 16 * px)
+                .modifier(ActionModifier(action: currentAction))
+                .modifier(ClawdHoverModifier(hoveringCharacter: $hoveringCharacter, onActive: { loc in
+                    let mid = 15 * px / 2
+                    hoverSide = loc.x < mid - 10 ? .left : (loc.x > mid + 10 ? .right : .center)
+                    updateLookDirection(at: loc, in: CGSize(width: 15 * px, height: 16 * px))
+                }, onEnded: {
+                    hoverSide = .none
+                    hoverDirectionIndex = nil
+                }))
+                .onTapGesture { handleTap() }
+        }
+    }
+
+    private func providerAssetName(for providerID: String) -> String? {
+        providerID == "codex" ? "OpenAILogo" : LimitsSettingsStore.iconNames[providerID]
+    }
+
+    private func bundledProviderIcon(for providerID: String) -> NSImage? {
+        let filenames = [
+            "cursor": "cursor.svg",
+            "kimi": "kimi.svg",
+            "kiro": "kiro.svg",
+            "grok": "grok.svg",
+            "copilot": "copilot.svg",
+            "zcode": "zcode.svg",
+            "opencodeGo": "opencode.svg",
+        ]
+        guard let filename = filenames[providerID],
+              let url = Bundle.main.resourceURL?
+                .appendingPathComponent("EmbeddedServer/tokentracker/dashboard/dist/brand-logos/\(filename)"),
+              var svg = try? String(contentsOf: url, encoding: .utf8) else {
+            return nil
+        }
+
+        let foreground = colorScheme == .dark ? "#FFFFFF" : "#111111"
+        svg = svg.replacingOccurrences(of: "currentColor", with: foreground)
+        guard let data = svg.data(using: .utf8),
+              let image = NSImage(data: data) else {
+            return nil
+        }
+        image.size = NSSize(width: 48, height: 48)
+        image.isTemplate = false
+        return image
     }
 
     /// Standalone desktop pet: enlarged sprite with a hover/tap bubble floating above it.

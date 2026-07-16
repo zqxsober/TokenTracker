@@ -159,7 +159,7 @@ test("Codex reset bank scope guard freezes widget menu bar and native bridge sur
   );
 
   const menuBarMetricEnum = menuBarDisplayPreferences.match(
-    /enum MenuBarDisplayMetric: String, CaseIterable \{[\s\S]*?\n\}\n\nprivate extension/,
+    /enum MenuBarDisplayMetric: String, CaseIterable \{[\s\S]*?\n\}\n\n(?:private )?extension/,
   );
   assert.ok(menuBarMetricEnum, "MenuBarDisplayMetric enum should be present");
   assertNoResetBankSurface(menuBarMetricEnum[0], "menu-bar metric enum");

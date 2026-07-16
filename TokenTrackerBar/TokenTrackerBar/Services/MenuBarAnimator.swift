@@ -23,12 +23,10 @@ final class MenuBarAnimator {
     private var frameIndex = 0
     private(set) var currentState: State = .idle
     private var renderedImage: NSImage
+    private var overrideImage: NSImage?
 
     /// UserDefaults key for animation toggle
     private static let enabledKey = "MenuBarAnimationEnabled"
-
-    /// Static fallback icon (original lightning bolt)
-    private let fallbackIcon: NSImage
 
     // SVG → canvas transform:
     // scale 1.4pt per SVG unit, character top at SVG y=6
@@ -65,7 +63,6 @@ final class MenuBarAnimator {
         self.button = button
         let icon = NSImage(named: "MenuBarIcon") ?? NSImage()
         icon.isTemplate = true
-        self.fallbackIcon = icon
         self.renderedImage = icon
         applyCurrentState()
     }
@@ -78,13 +75,25 @@ final class MenuBarAnimator {
         applyCurrentState()
     }
 
+    /// Replaces the animated Clawd frames with a provider icon. Passing nil
+    /// restores the user's existing animation preference and current state.
+    func setOverrideImage(_ image: NSImage?) {
+        overrideImage = image
+        applyCurrentState()
+    }
+
     func applyCurrentState() {
         frameIndex = 0
         stopAnimation()
         cancelBlink()
 
+        if let overrideImage {
+            setButtonImage(overrideImage)
+            return
+        }
+
         guard isEnabled else {
-            setButtonImage(fallbackIcon)
+            setButtonImage(idleFrame)
             return
         }
 
@@ -119,7 +128,9 @@ final class MenuBarAnimator {
     }
 
     private func tick() {
-        guard currentState == .syncing, !syncFrames.isEmpty else { return }
+        guard overrideImage == nil,
+              currentState == .syncing,
+              !syncFrames.isEmpty else { return }
         setButtonImage(syncFrames[frameIndex % syncFrames.count])
         frameIndex += 1
     }
@@ -140,13 +151,16 @@ final class MenuBarAnimator {
     }
 
     private func playBlink() {
+        guard overrideImage == nil else { return }
         guard currentState == .idle, !reduceMotion, isEnabled else {
             if currentState == .idle { scheduleNextBlink() }
             return
         }
         setButtonImage(blinkFrame)
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) { [weak self] in
-            guard let self, self.currentState == .idle else { return }
+            guard let self,
+                  self.overrideImage == nil,
+                  self.currentState == .idle else { return }
             self.setButtonImage(self.idleFrame)
             self.scheduleNextBlink()
         }
@@ -248,9 +262,10 @@ final class MenuBarAnimator {
     // MARK: - Helpers
 
     private func setButtonImage(_ image: NSImage) {
-        renderedImage = image
-        button?.image = image
-        onImageUpdated?(image)
+        let displayedImage = overrideImage ?? image
+        renderedImage = displayedImage
+        button?.image = displayedImage
+        onImageUpdated?(displayedImage)
     }
 
     private var reduceMotion: Bool {

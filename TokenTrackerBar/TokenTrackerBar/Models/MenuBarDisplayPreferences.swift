@@ -151,7 +151,7 @@ enum MenuBarDisplayMetric: String, CaseIterable {
     }
 }
 
-private extension UsageLimitsResponse {
+extension UsageLimitsResponse {
     /// Whether a provider is currently usable (configured with no error).
     /// Optional providers (kimi, copilot) treated as unavailable when nil.
     func isProviderAvailable(_ key: String) -> Bool {
@@ -166,6 +166,7 @@ private extension UsageLimitsResponse {
         case "copilot": return (copilot?.configured == true) && (copilot?.error == nil)
         case "antigravity": return antigravity.configured && antigravity.error == nil
         case "zcode": return (zcode?.configured == true) && (zcode?.error == nil)
+        case "opencodeGo": return (opencodeGo?.configured == true) && (opencodeGo?.error == nil)
         default: return false
         }
     }
@@ -210,6 +211,16 @@ enum MenuBarDisplayPreferences {
     static let key = "MenuBarDisplayItems"
     static let defaultIDs = [MenuBarDisplayMetric.todayTokens.rawValue, MenuBarDisplayMetric.todayCost.rawValue]
     static let maxVisibleItems = 2
+
+    /// Provider attached to the leading metric currently shown in the menu bar.
+    /// Token and cost metrics intentionally return nil because they are global.
+    static func leadingProvider(for displayedMetricIDs: [String]) -> String? {
+        guard let firstID = displayedMetricIDs.first,
+              let metric = MenuBarDisplayMetric(rawValue: firstID) else {
+            return nil
+        }
+        return metric.providerKey
+    }
 
     /// Selectable metric ids for the dashboard dropdown.
     /// Token/cost metrics are always included. Limit slots require a healthy
@@ -294,5 +305,35 @@ enum MenuBarDisplayPreferences {
             seen.insert(fallbackID)
         }
         return Array(normalized.prefix(maxVisibleItems))
+    }
+}
+
+enum MenuBarIconPreference: String, CaseIterable {
+    case claude
+    case openAI = "openai"
+
+    static let key = "MenuBarIconPreference"
+
+    /// Migrates the legacy metric-driven icon once, then keeps the user's icon
+    /// choice independent from future changes to the displayed metrics.
+    static func read(from defaults: UserDefaults = .standard) -> MenuBarIconPreference {
+        if let rawValue = defaults.string(forKey: key),
+           let preference = MenuBarIconPreference(rawValue: rawValue) {
+            return preference
+        }
+
+        let migratedPreference: MenuBarIconPreference =
+            MenuBarDisplayPreferences.leadingProvider(
+                for: MenuBarDisplayPreferences.read(from: defaults)
+            ) == "codex" ? .openAI : .claude
+        defaults.set(migratedPreference.rawValue, forKey: key)
+        return migratedPreference
+    }
+
+    static func write(
+        _ preference: MenuBarIconPreference,
+        to defaults: UserDefaults = .standard
+    ) {
+        defaults.set(preference.rawValue, forKey: key)
     }
 }

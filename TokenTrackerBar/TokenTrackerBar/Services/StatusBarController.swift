@@ -41,8 +41,10 @@ final class StatusBarController: NSObject {
 
     private let menuBarHeight: CGFloat = 22
     private let menuBarIconSize = NSSize(width: 22, height: 22)
+    private let openAIMenuBarIconSize = NSSize(width: 18, height: 18)
     private let emptyAttributedTitle = NSAttributedString(string: "")
     private var isUpdatingDisplay = false
+    private var appliedMenuBarIconPreference: MenuBarIconPreference?
 
     private static let showStatsKey = "MenuBarShowStats"
     private var showStats: Bool {
@@ -206,6 +208,7 @@ final class StatusBarController: NSObject {
         defer { isUpdatingDisplay = false }
         guard let button = statusItem.button else { return }
         let displayItems = buildMenuBarDisplayValues()
+        updateMenuBarIconOverride()
 
         // Freeze statusItem.length while the popover is shown: stats publishers and
         // animator frames both call this method, and a flicker in length drags the
@@ -235,6 +238,33 @@ final class StatusBarController: NSObject {
             }
             animator?.applyCurrentState()
         }
+    }
+
+    /// Applies the manually selected icon through the animator so blink and
+    /// sync frames cannot replace the OpenAI override.
+    private func updateMenuBarIconOverride() {
+        let preference = MenuBarIconPreference.read()
+        guard preference != appliedMenuBarIconPreference else { return }
+        appliedMenuBarIconPreference = preference
+
+        guard preference == .openAI,
+              let sourceImage = NSImage(named: "OpenAILogo") else {
+            animator?.setOverrideImage(nil)
+            return
+        }
+
+        let iconRect = NSRect(
+            x: (menuBarIconSize.width - openAIMenuBarIconSize.width) / 2,
+            y: (menuBarIconSize.height - openAIMenuBarIconSize.height) / 2,
+            width: openAIMenuBarIconSize.width,
+            height: openAIMenuBarIconSize.height
+        )
+        let icon = NSImage(size: menuBarIconSize, flipped: false) { _ in
+            sourceImage.draw(in: iconRect)
+            return true
+        }
+        icon.isTemplate = true
+        animator?.setOverrideImage(icon)
     }
 
     private func buildMenuBarDisplayValues() -> [MenuBarDisplayValue] {
@@ -430,35 +460,25 @@ final class StatusBarController: NSObject {
     }
 
     private func makeDisplayMenuBarImage(icon: NSImage?, items: [MenuBarDisplayValue]) -> NSImage {
-        let valueFont = NSFont.monospacedDigitSystemFont(ofSize: 10, weight: .regular)
-        let labelFont = NSFont.systemFont(ofSize: 7, weight: .regular)
+        let valueFont = NSFont.monospacedDigitSystemFont(ofSize: 11, weight: .regular)
         let valueColor = NSColor.labelColor
-        let labelColor = NSColor.labelColor
 
         let columns = items.map { item in
             let value = NSAttributedString(string: item.value, attributes: [
                 .font: valueFont,
                 .foregroundColor: valueColor,
             ])
-            let label = NSAttributedString(string: item.label, attributes: [
-                .font: labelFont,
-                .foregroundColor: labelColor,
-            ])
-            let width = ceil(max(value.size().width, label.size().width))
-            return (value: value, label: label, width: width)
+            return (value: value, width: ceil(value.size().width))
         }
 
         let iconTrailingPadding: CGFloat = 6
         let trailingPadding: CGFloat = 3
-        let lineGap: CGFloat = -1
         let sepGap: CGFloat = 4
 
         let valueHeight = ceil(max(valueFont.ascender - valueFont.descender, columns.map { $0.value.size().height }.max() ?? 0))
-        let labelHeight = ceil(max(labelFont.ascender - labelFont.descender, columns.map { $0.label.size().height }.max() ?? 0))
-        let textBlockHeight = valueHeight + lineGap + labelHeight
-        let textOriginY = floor((menuBarHeight - textBlockHeight) / 2)
-        let labelOriginY = textOriginY
-        let valueOriginY = labelOriginY + labelHeight + lineGap
+        let valueOriginY = floor((menuBarHeight - valueHeight) / 2)
+        let separatorHeight = min(valueHeight, menuBarHeight - 6)
+        let separatorOriginY = floor((menuBarHeight - separatorHeight) / 2)
 
         let iconWidth = menuBarIconSize.width
         let textOriginX = iconWidth + iconTrailingPadding
@@ -489,14 +509,12 @@ final class StatusBarController: NSObject {
                 if index > 0 {
                     let sepX = cursorX + sepGap
                     NSColor.labelColor.withAlphaComponent(0.5).setFill()
-                    NSRect(x: sepX, y: labelOriginY + 1, width: 0.5, height: textBlockHeight - 2).fill()
+                    NSRect(x: sepX, y: separatorOriginY, width: 0.5, height: separatorHeight).fill()
                     cursorX = sepX + 1 + sepGap
                 }
 
                 let valueRect = NSRect(x: cursorX, y: valueOriginY, width: column.width, height: valueHeight)
-                let labelRect = NSRect(x: cursorX, y: labelOriginY, width: column.width, height: labelHeight)
                 column.value.draw(in: self.centeredRect(for: column.value, in: valueRect))
-                column.label.draw(in: self.centeredRect(for: column.label, in: labelRect))
                 cursorX += column.width
             }
 
